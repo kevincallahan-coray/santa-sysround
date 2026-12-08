@@ -27,6 +27,9 @@ Decoders (method labels):
     full            exact SDPA                          reads C K-rows, C V-rows
     sys{S}[-mid]    systematic sampling (searchsorted)  reads C K-rows, |union| V-rows
     round{S}[-mid]  systematic rounding (this file)     reads C K-rows, |union| V-rows
+    strat{S}        floor(x) + one draw per unit window of the fraction tail
+    grp{S}[l{L}]    floor(x) + systematic rounding over blocks of L fractions,
+                    then iid draws inside each block (L defaults to 32)
 
 Row accounting is per KV head per decode step (GQA: a row is fetched once for
 the whole group, so V rows = union of nonzero rows over the group's query
@@ -50,13 +53,14 @@ import torch.nn.functional as F
 @dataclass(frozen=True)
 class Method:
     label: str
-    decoder: str                # dense | sys | round
+    decoder: str                # dense | sys | round | strat | grp
     s: int | None = None
     offset: str = "random"      # random | midpoint
+    group: int | None = None    # grp only: block size L
 
 
 def parse_method(text: str) -> Method:
-    """`full`, `sys128`, `sys128-mid`, `round128`, `round128-mid`."""
+    """`full`, `sys128[-mid]`, `round128[-mid]`, `strat128`, `grp128` (L=32), `grp128l16`."""
     label = text.strip().lower()
     if label in ("full", "dense"):
         return Method("full", "dense")
@@ -64,7 +68,17 @@ def parse_method(text: str) -> Method:
     body = label
     if body.endswith("-mid"):
         body, offset = body[:-4], "midpoint"
-    for dec in ("round", "sys"):
+    if offset == "random" and body.startswith("grp"):
+        s_txt, sep, l_txt = body[3:].partition("l")
+        if s_txt.isdigit() and (l_txt.isdigit() if sep else True) and int(s_txt) >= 1:
+            group = int(l_txt) if l_txt else 32
+            if group < 1:
+                raise ValueError(f"L must be >= 1 in {text!r}")
+            return Method(label, "grp", int(s_txt), "random", group)
+        raise ValueError(f"bad method {text!r}")
+    for dec in ("round", "sys", "strat"):
+        if dec == "strat" and offset != "random":
+            continue
         if body.startswith(dec) and body[len(dec):].isdigit():
             s = int(body[len(dec):])
             if s < 1:
@@ -192,6 +206,85 @@ def syssample_counts(scores: torch.Tensor, s: int, u: torch.Tensor) -> torch.Ten
     return n
 
 
+# --- deterministic integer part + sampled tail ------------------------------
+#
+# x_i = S*p_i is split into a_i = floor(x_i), always taken (weight a_i/S), and a
+# fraction f_i in [0,1).  The tail budget R = S - sum a_i = sum f_i is an integer.
+# Write F for the cumulative sum of f (F_C = R).  A tail scheme must give extra
+# counts e_i with E[e_i] = f_i for the output to stay unbiased.
+#
+# Note: systematic rounding of x (round{S}) is already "a + systematic rounding
+# of f", because floor(A_i + F_i + u) = A_i + floor(F_i + u) for integer A_i.
+# The two schemes below change only how the tail is drawn.
+
+def _split(scores: torch.Tensor, s: int):
+    w = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
+    x = w * (float(s) / w.sum(dim=-1, keepdim=True))
+    a = torch.floor(x)
+    f = (x - a).clamp_min(0.0)
+    R = (float(s) - a.sum(dim=-1, keepdim=True)).clamp_min(0.0)       # exact integer
+    F = f.cumsum(dim=-1)
+    F = F * (R / F[..., -1:].clamp_min(1e-30))                         # pin F_C to R
+    F[..., -1:] = R
+    return a, F, R
+
+
+def strat_counts(scores: torch.Tensor, s: int, u: torch.Tensor, gen) -> torch.Tensor:
+    """Idea 1, corrected: one draw per unit window of the tail.
+
+    The random-offset crossings k - u (k = 1..R) cut [0, R) into R windows of
+    length 1 (the head [0, 1-u) and the tail [R-u, R) join into one window).
+    Each window gets one draw, a uniform point inside it, so a row is picked
+    with probability equal to the part of its fraction that lies inside that
+    window.  Rows that straddle a crossing are split between the two windows.
+    Summed over windows, E[e_i] = f_i exactly.  (Drawing in proportion to the
+    *whole* fractions of the rows between crossings is biased: see README.)
+    """
+    a, F, R = _split(scores, s)
+    c = scores.shape[-1]
+    kmax = min(s, c)                                   # R <= S and R < #nonzero f <= C
+    k = torch.arange(kmax, device=scores.device, dtype=torch.float32)
+    v = torch.rand(scores.shape[:-1] + (kmax,), device=scores.device, generator=gen)
+    t = torch.remainder(k - u + v, R.clamp_min(1.0))   # window k=0 is the wrapped one
+    idx = torch.searchsorted(F.contiguous(), t.contiguous(), right=True).clamp_max(c - 1)
+    e = torch.zeros_like(a)
+    e.scatter_add_(-1, idx, (k < R).float())
+    return a + e
+
+
+def group_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor, gen) -> torch.Tensor:
+    """Idea 2: blocks of L consecutive fractions.
+
+    Block mass G_b = sum of f over the block, in [0, L).  Systematic rounding
+    of G with offset u gives m_b in {floor(G_b), ceil(G_b)}, sum m_b = R, and
+    E[m_b] = G_b.  Each block then takes m_b independent draws in proportion
+    to its fractions (a uniform point in the block's segment of F), so
+    E[e_i] = G_b * f_i / G_b = f_i.  L = 1 reduces to round{S} exactly.
+    """
+    a, F, R = _split(scores, s)
+    c = scores.shape[-1]
+    nb = -(-c // L)
+    ends = (torch.arange(1, nb + 1, device=scores.device) * L - 1).clamp_max(c - 1)
+    g_end = F.index_select(-1, ends)                                   # [..., nb]
+    g_start = torch.cat([torch.zeros_like(g_end[..., :1]), g_end[..., :-1]], dim=-1)
+    hi = torch.floor(g_end + u)
+    m = hi - torch.cat([torch.floor(u).expand_as(hi[..., :1]), hi[..., :-1]], dim=-1)
+    cm = m.cumsum(dim=-1)                                              # last == R
+    kmax = min(s, c)
+    j = torch.arange(kmax, device=scores.device, dtype=torch.float32)
+    j = j.expand(scores.shape[:-1] + (kmax,)).contiguous()
+    blk = torch.searchsorted(cm.contiguous(), j, right=True).clamp_max(nb - 1)   # slot -> block
+    v = torch.rand(j.shape, device=scores.device, generator=gen)
+    lo_, hi_ = g_start.gather(-1, blk), g_end.gather(-1, blk)
+    t = lo_ + v * (hi_ - lo_)
+    idx = torch.searchsorted(F.contiguous(), t.contiguous(), right=True)
+    first = blk * L
+    idx = torch.minimum(torch.maximum(idx, first), (first + L - 1).clamp_max(c - 1))
+    e = torch.zeros_like(a)
+    e.scatter_add_(-1, idx, (j < R).float())
+    return a + e
+
+
 def _offset(shape, m: Method, device, gen):
     if m.offset == "midpoint":
         return torch.full(shape, 0.5, device=device)
@@ -222,6 +315,10 @@ def decode_attend(scores: torch.Tensor, value: torch.Tensor, m: Method, gen):
         n = sysround_counts(scores, m.s, u)
     elif m.decoder == "sys":
         n = syssample_counts(scores, m.s, u)
+    elif m.decoder == "strat":
+        n = strat_counts(scores, m.s, u, gen)
+    elif m.decoder == "grp":
+        n = group_counts(scores, m.s, m.group, u, gen)
     else:
         raise ValueError(m.decoder)
 

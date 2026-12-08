@@ -111,4 +111,65 @@ small[..., -5:] = 0.0
 o, info = sb.decode_attend(small, value[..., :20, :], sb.parse_method("round128"), gen)
 assert torch.isfinite(o).all()
 
+# ---------------------------------------------------------------------------
+# floor(x) + tail decoders: strat{S} (idea 1, corrected) and grp{S}l{L} (idea 2)
+# ---------------------------------------------------------------------------
+assert sb.parse_method("grp128") == sb.Method("grp128", "grp", 128, "random", 32)
+assert sb.parse_method("grp64l8").group == 8
+assert sb.parse_method("strat64").decoder == "strat"
+for bad in ("grp", "grpl32", "grp64l", "grp64l0", "strat64-mid", "grp64-mid"):
+    try:
+        sb.parse_method(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(bad)
+
+for name, fn in (("strat", lambda sc, s, u: sb.strat_counts(sc, s, u, gen)),
+                 ("grp32", lambda sc, s, u: sb.group_counts(sc, s, 32, u, gen)),
+                 ("grp4", lambda sc, s, u: sb.group_counts(sc, s, 4, u, gen))):
+    for s in (1, 7, 32, 128, 1000):
+        u = torch.rand(B, G, R, 1, generator=gen)
+        n = fn(scores, s, u)
+        x = p * s
+        assert torch.equal(n, n.round()), name
+        assert (n.sum(-1) == s).all(), (name, s, n.sum(-1))
+        assert (n >= torch.floor(x) - 1e-6).all(), name          # deterministic part kept
+        assert (n[..., -5:] == 0).all(), name                    # masked keys never read
+        assert ((n > 0).sum(-1) <= s).all(), name
+    # unbiased: E[n_i] = x_i
+    s = 32
+    acc = torch.zeros_like(p)
+    N = 6000
+    for _ in range(N):
+        acc += fn(scores, s, torch.rand(B, G, R, 1, generator=gen))
+    dev = (acc / N - p * s).abs().max()
+    print(f"{name}: max |E[n]-x| over {N} draws = {dev:.4f}")
+    assert dev < 0.05, (name, dev)
+
+# grp with L=1 is round{S}, draw for draw
+for s in (16, 128):
+    u = torch.rand(B, G, R, 1, generator=gen)
+    assert torch.equal(sb.group_counts(scores, s, 1, u, gen), sb.sysround_counts(scores, s, u)), s
+print("grp L=1 == round: ok")
+
+# decoders end to end: unbiased output, error falls with S, close to round
+for lab in ("strat8", "grp8"):
+    acc = torch.zeros_like(exact)
+    for _ in range(N):
+        acc += sb.decode_attend(scores, value, sb.parse_method(lab), gen)[0]
+    print(f"{lab}: mean-of-{N} rel err {rel(acc / N):.4f}")
+    assert rel(acc / N) < 0.05, lab
+for dec in ("strat", "grp"):
+    errs = [sum(rel(sb.decode_attend(scores, value, sb.parse_method(f"{dec}{s}"), gen)[0])
+                for _ in range(50)) / 50 for s in (8, 32, 128, 512)]
+    print(f"{dec:5s} err vs S", [round(e, 4) for e in errs])
+    assert all(x > y for x, y in zip(errs, errs[1:])), dec
+    for er, eround in zip(errs, errs_r):
+        assert er < 1.5 * eround, (dec, er, eround)
+o, info = sb.decode_attend(small, value[..., :20, :], sb.parse_method("grp128"), gen)
+assert torch.isfinite(o).all()
+o, info = sb.decode_attend(small, value[..., :20, :], sb.parse_method("strat128"), gen)
+assert torch.isfinite(o).all()
+
 print("test_backend: PASS")
