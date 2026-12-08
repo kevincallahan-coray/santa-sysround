@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+results/
+*.b64
+*.tar.gz

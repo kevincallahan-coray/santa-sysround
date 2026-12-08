@@ -1,0 +1,222 @@
+"""RULER runs for S^2ANTA systematic rounding (full KV cache).
+
+  --mode e2e     One exact prefill per example, shared by every method (paired
+                 comparison); each method greedy-decodes from its own copy of
+                 the cache.  Scores accuracy and counts K/V rows per KV head.
+  --mode oracle  Dense greedy trajectory; at every decode step and layer each
+                 variant's attention output is compared to exact (relative L2
+                 error, cosine).  No compounding.
+
+Methods: full | sys{S}[-mid] | round{S}[-mid]   (see sysround_backend.py)
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import pathlib
+import sys
+import time
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from sysround_backend import BACKEND_NAME, CONTROLLER, parse_method, register_backend  # noqa: E402
+
+RULER_TOKENS = {"fwe": 50, "niah_multivalue": 128, "qa_1": 32, "qa_2": 32}
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--dataset", required=True, help="RULER JSONL")
+    p.add_argument("--task", required=True)
+    p.add_argument("--output-dir", required=True)
+    p.add_argument("--mode", choices=["e2e", "oracle"], default="e2e")
+    p.add_argument("--model", default="meta-llama/Meta-Llama-3.1-8B-Instruct")
+    p.add_argument("--methods", required=True, help="comma-separated method labels")
+    p.add_argument("--max-examples", type=int, default=100)
+    p.add_argument("--max-input-tokens", type=int, default=32768, help="refuse longer prompts")
+    p.add_argument("--max-new-tokens", type=int, default=None)
+    p.add_argument("--seed", type=int, default=1690)
+    p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    return p.parse_args(argv)
+
+
+def load_rows(path, n):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for _, line in zip(range(n), f)]
+
+
+def ruler_ids(tok, rec, max_tokens):
+    prompt = rec.get("input") or rec.get("prompt")
+    prefix = rec.get("answer_prefix")
+    if prefix and prefix.strip() and prefix.strip() not in prompt[-max(256, len(prefix) + 16):]:
+        prompt = prompt + prefix
+    pre = "<|start_header_id|>" in prompt or prompt.startswith("<|begin_of_text|>") or prompt.startswith("<s>")
+    ids = tok(prompt, return_tensors="pt", add_special_tokens=not pre)["input_ids"]
+    if ids.shape[-1] > max_tokens:
+        raise ValueError(f"RULER prompt has {ids.shape[-1]} tokens > {max_tokens}; refusing to truncate")
+    return ids
+
+
+def cache_layers(cache):
+    if hasattr(cache, "layers"):
+        return [(lay.keys, lay.values) for lay in cache.layers]
+    return list(zip(cache.key_cache, cache.value_cache))
+
+
+def clone_cache(model, layers):
+    cache = DynamicCache(config=model.config)
+    for i, (k, v) in enumerate(layers):
+        cache.update(k.clone(), v.clone(), i)
+    return cache
+
+
+def stop_ids(model, tok):
+    eos = model.generation_config.eos_token_id
+    eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
+    eos.add(tok.eos_token_id)
+    return {e for e in eos if e is not None}
+
+
+@torch.inference_mode()
+def prefill(model, ids):
+    CONTROLLER.oracle_variants = None
+    cache = DynamicCache(config=model.config)
+    out = model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=1)
+    return cache, out.logits[0, -1].argmax().item()
+
+
+@torch.inference_mode()
+def greedy(model, cache, first_tok, n_prompt, max_new, stops):
+    toks = [first_tok]
+    dev = model.device
+    while len(toks) < max_new and toks[-1] not in stops:
+        pos = n_prompt + len(toks) - 1
+        out = model(input_ids=torch.tensor([[toks[-1]]], device=dev), past_key_values=cache,
+                    position_ids=torch.tensor([[pos]], device=dev), use_cache=True)
+        toks.append(out.logits[0, -1].argmax().item())
+    if toks and toks[-1] in stops:
+        toks = toks[:-1]
+    return toks
+
+
+def load_model(name, dtype):
+    register_backend()
+    tok = AutoTokenizer.from_pretrained(name, token=os.getenv("HF_TOKEN"))
+    model = AutoModelForCausalLM.from_pretrained(
+        name, token=os.getenv("HF_TOKEN"), dtype=getattr(torch, dtype),
+        attn_implementation=BACKEND_NAME, low_cpu_mem_usage=True,
+    ).cuda().eval()
+    return tok, model
+
+
+def write_csv(path, rows):
+    if not rows:
+        return
+    keys = list(dict.fromkeys(k for r in rows for k in r))
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=keys)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    from ruler_metrics import metric_for_task, score_prediction
+    metric = metric_for_task(args.task)
+
+    out_dir = pathlib.Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    methods = [parse_method(x) for x in args.methods.split(",") if x.strip()]
+    if len({m.label for m in methods}) != len(methods):
+        raise ValueError("duplicate method labels")
+    CONTROLLER.init_stats([m.label for m in methods])
+
+    tok, model = load_model(args.model, args.dtype)
+    rows = load_rows(args.dataset, args.max_examples)
+    max_new = args.max_new_tokens or RULER_TOKENS.get(args.task, 64)
+    stops = stop_ids(model, tok)
+    print(f"model={args.model} gpu={torch.cuda.get_device_name(0)} mode={args.mode} "
+          f"methods={[m.label for m in methods]}", flush=True)
+
+    scores = {m.label: [] for m in methods}
+    pred_files = {}
+    if args.mode == "e2e":
+        pred_files = {m.label: open(out_dir / f"{args.task}_{m.label}.jsonl", "w", encoding="utf-8")
+                      for m in methods}
+    t_start = time.time()
+    lengths = []
+    secs = {m.label: 0.0 for m in methods}
+
+    for i, rec in enumerate(rows):
+        ids = ruler_ids(tok, rec, args.max_input_tokens).to(model.device)
+        n = ids.shape[-1]
+        lengths.append(n)
+        torch.cuda.reset_peak_memory_stats()
+        cache, first = prefill(model, ids)
+
+        if args.mode == "oracle":
+            CONTROLLER.set_oracle(methods, args.seed + i)
+            toks = greedy(model, cache, first, n, max_new, stops)
+            pred = tok.decode(toks, skip_special_tokens=True).strip()
+            sc = 100.0 * score_prediction(pred, rec.get("outputs", []), metric)
+            print(f"[oracle {i+1}/{len(rows)}] n={n} steps={len(toks)} dense_score={sc:.1f} "
+                  f"pred={pred[:80]!r}", flush=True)
+        else:
+            layers = cache_layers(cache)
+            for j, m in enumerate(methods):
+                CONTROLLER.set_method(m, args.seed + 7919 * i + j)
+                c = clone_cache(model, layers)
+                t0 = time.time()
+                toks = greedy(model, c, first, n, max_new, stops)
+                secs[m.label] += time.time() - t0
+                del c
+                pred = tok.decode(toks, skip_special_tokens=True).strip()
+                sc = 100.0 * score_prediction(pred, rec.get("outputs", []), metric)
+                scores[m.label].append(sc)
+                pred_files[m.label].write(json.dumps({
+                    "index": rec.get("index", i), "prompt_tokens": n, "pred": pred,
+                    "score": sc, "method": m.label, "answers": rec.get("outputs"),
+                }) + "\n")
+                pred_files[m.label].flush()
+                print(f"[{m.label} {i+1}/{len(rows)}] n={n} score={sc:.1f} pred={pred[:80]!r}", flush=True)
+            del layers
+        del cache
+        print(f"  example {i+1} done; peak_gpu_gib={torch.cuda.max_memory_allocated()/2**30:.1f} "
+              f"elapsed={time.time()-t_start:.0f}s", flush=True)
+
+        # Rewrite the summary after every example so a preempted pod still leaves results.
+        summary = []
+        for m in methods:
+            row = {"task": args.task, "mode": args.mode, "method": m.label, "decoder": m.decoder,
+                   "s": m.s, "offset": m.offset, "examples": i + 1,
+                   "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
+                   "seed": args.seed}
+            if args.mode == "e2e":
+                row["score"] = round(sum(scores[m.label]) / len(scores[m.label]), 4)
+                row["decode_seconds"] = round(secs[m.label], 1)
+            row.update(CONTROLLER.stats[m.label].as_dict())
+            summary.append(row)
+        name = "summary.csv" if args.mode == "e2e" else "oracle_summary.csv"
+        write_csv(out_dir / name, summary)
+        if args.mode == "oracle":
+            layer_rows = [{"method": m.label, "layer": layer, "rel_err_mean": s / max(k, 1)}
+                          for m in methods
+                          for layer, (s, k) in sorted(CONTROLLER.stats[m.label].per_layer_err.items())]
+            write_csv(out_dir / "oracle_per_layer.csv", layer_rows)
+
+    for f in pred_files.values():
+        f.close()
+    name = "summary.csv" if args.mode == "e2e" else "oracle_summary.csv"
+    print(f"\nWrote {out_dir}", flush=True)
+    with open(out_dir / name, encoding="utf-8") as f:
+        print(f.read())
+
+
+if __name__ == "__main__":
+    main()
