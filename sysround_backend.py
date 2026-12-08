@@ -27,9 +27,10 @@ Decoders (method labels):
     full            exact SDPA                          reads C K-rows, C V-rows
     sys{S}[-mid]    systematic sampling (searchsorted)  reads C K-rows, |union| V-rows
     round{S}[-mid]  systematic rounding (this file)     reads C K-rows, |union| V-rows
-    strat{S}        floor(x) + one draw per unit window of the fraction tail
     grp{S}[l{L}]    floor(x) + systematic rounding over blocks of L fractions,
-                    then iid draws inside each block (L defaults to 32)
+                    then iid draws inside each block (L defaults to 32); unbiased
+    grpnr{S}[l{L}]  same, but the m_b draws inside a block are WITHOUT
+                    replacement (hardware-friendly; biased, see group_nr_counts)
 
 Row accounting is per KV head per decode step (GQA: a row is fetched once for
 the whole group, so V rows = union of nonzero rows over the group's query
@@ -53,14 +54,14 @@ import torch.nn.functional as F
 @dataclass(frozen=True)
 class Method:
     label: str
-    decoder: str                # dense | sys | round | strat | grp
+    decoder: str                # dense | sys | round | grp | grpnr
     s: int | None = None
     offset: str = "random"      # random | midpoint
-    group: int | None = None    # grp only: block size L
+    group: int | None = None    # grp/grpnr only: block size L
 
 
 def parse_method(text: str) -> Method:
-    """`full`, `sys128[-mid]`, `round128[-mid]`, `strat128`, `grp128` (L=32), `grp128l16`."""
+    """`full`, `sys128[-mid]`, `round128[-mid]`, `grp128` (L=32), `grp128l16`, `grpnr128[l16]`."""
     label = text.strip().lower()
     if label in ("full", "dense"):
         return Method("full", "dense")
@@ -69,16 +70,15 @@ def parse_method(text: str) -> Method:
     if body.endswith("-mid"):
         body, offset = body[:-4], "midpoint"
     if offset == "random" and body.startswith("grp"):
-        s_txt, sep, l_txt = body[3:].partition("l")
+        dec = "grpnr" if body.startswith("grpnr") else "grp"
+        s_txt, sep, l_txt = body[len(dec):].partition("l")
         if s_txt.isdigit() and (l_txt.isdigit() if sep else True) and int(s_txt) >= 1:
             group = int(l_txt) if l_txt else 32
             if group < 1:
                 raise ValueError(f"L must be >= 1 in {text!r}")
-            return Method(label, "grp", int(s_txt), "random", group)
+            return Method(label, dec, int(s_txt), "random", group)
         raise ValueError(f"bad method {text!r}")
-    for dec in ("round", "sys", "strat"):
-        if dec == "strat" and offset != "random":
-            continue
+    for dec in ("round", "sys"):
         if body.startswith(dec) and body[len(dec):].isdigit():
             s = int(body[len(dec):])
             if s < 1:
@@ -103,6 +103,8 @@ class Stats:
     err_sq_sum: float = 0.0
     cos_sum: float = 0.0
     err_n: int = 0
+    meanK_err_sum: float = 0.0  # error of the average of K independent draws (oracle repeats)
+    meanK_n: int = 0
     per_layer_err: dict = field(default_factory=dict)
 
     def as_dict(self):
@@ -124,6 +126,10 @@ class Stats:
                 "rel_err_std": max(self.err_sq_sum / self.err_n - m * m, 0.0) ** 0.5,
                 "cos_mean": self.cos_sum / self.err_n,
             })
+        if self.meanK_n:
+            # Unbiased decoders: about rel_err_mean / sqrt(K).  A biased decoder
+            # levels off above that; the excess estimates its bias.
+            out["rel_err_of_meanK"] = self.meanK_err_sum / self.meanK_n
         return out
 
 
@@ -132,6 +138,7 @@ class Controller:
         self.seed = 0
         self.method = parse_method("full")
         self.oracle_variants: list[Method] | None = None
+        self.oracle_repeats = 1     # K independent draws per variant per oracle step
         self.stats: dict[str, Stats] = {}
         self._gen: dict[str, torch.Generator] = {}
 
@@ -215,7 +222,7 @@ def syssample_counts(scores: torch.Tensor, s: int, u: torch.Tensor) -> torch.Ten
 #
 # Note: systematic rounding of x (round{S}) is already "a + systematic rounding
 # of f", because floor(A_i + F_i + u) = A_i + floor(F_i + u) for integer A_i.
-# The two schemes below change only how the tail is drawn.
+# The schemes below change only how the tail is drawn.
 
 def _split(scores: torch.Tensor, s: int):
     w = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
@@ -229,27 +236,16 @@ def _split(scores: torch.Tensor, s: int):
     return a, F, R
 
 
-def strat_counts(scores: torch.Tensor, s: int, u: torch.Tensor, gen) -> torch.Tensor:
-    """Idea 1, corrected: one draw per unit window of the tail.
-
-    The random-offset crossings k - u (k = 1..R) cut [0, R) into R windows of
-    length 1 (the head [0, 1-u) and the tail [R-u, R) join into one window).
-    Each window gets one draw, a uniform point inside it, so a row is picked
-    with probability equal to the part of its fraction that lies inside that
-    window.  Rows that straddle a crossing are split between the two windows.
-    Summed over windows, E[e_i] = f_i exactly.  (Drawing in proportion to the
-    *whole* fractions of the rows between crossings is biased: see README.)
-    """
-    a, F, R = _split(scores, s)
-    c = scores.shape[-1]
-    kmax = min(s, c)                                   # R <= S and R < #nonzero f <= C
-    k = torch.arange(kmax, device=scores.device, dtype=torch.float32)
-    v = torch.rand(scores.shape[:-1] + (kmax,), device=scores.device, generator=gen)
-    t = torch.remainder(k - u + v, R.clamp_min(1.0))   # window k=0 is the wrapped one
-    idx = torch.searchsorted(F.contiguous(), t.contiguous(), right=True).clamp_max(c - 1)
-    e = torch.zeros_like(a)
-    e.scatter_add_(-1, idx, (k < R).float())
-    return a + e
+def _block_counts(F: torch.Tensor, L: int, u: torch.Tensor):
+    """Systematic rounding of block masses.  Returns (m [...,nb], g_start, g_end)."""
+    c = F.shape[-1]
+    nb = -(-c // L)
+    ends = (torch.arange(1, nb + 1, device=F.device) * L - 1).clamp_max(c - 1)
+    g_end = F.index_select(-1, ends)                                   # [..., nb]
+    g_start = torch.cat([torch.zeros_like(g_end[..., :1]), g_end[..., :-1]], dim=-1)
+    hi = torch.floor(g_end + u)
+    m = hi - torch.cat([torch.floor(u).expand_as(hi[..., :1]), hi[..., :-1]], dim=-1)
+    return m, g_start, g_end
 
 
 def group_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor, gen) -> torch.Tensor:
@@ -264,11 +260,7 @@ def group_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor, gen) -> 
     a, F, R = _split(scores, s)
     c = scores.shape[-1]
     nb = -(-c // L)
-    ends = (torch.arange(1, nb + 1, device=scores.device) * L - 1).clamp_max(c - 1)
-    g_end = F.index_select(-1, ends)                                   # [..., nb]
-    g_start = torch.cat([torch.zeros_like(g_end[..., :1]), g_end[..., :-1]], dim=-1)
-    hi = torch.floor(g_end + u)
-    m = hi - torch.cat([torch.floor(u).expand_as(hi[..., :1]), hi[..., :-1]], dim=-1)
+    m, g_start, g_end = _block_counts(F, L, u)
     cm = m.cumsum(dim=-1)                                              # last == R
     kmax = min(s, c)
     j = torch.arange(kmax, device=scores.device, dtype=torch.float32)
@@ -282,6 +274,35 @@ def group_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor, gen) -> 
     idx = torch.minimum(torch.maximum(idx, first), (first + L - 1).clamp_max(c - 1))
     e = torch.zeros_like(a)
     e.scatter_add_(-1, idx, (j < R).float())
+    return a + e
+
+
+def group_nr_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor, gen) -> torch.Tensor:
+    """Idea 2 without replacement (hardware-friendly variant).
+
+    Block counts m_b exactly as in group_counts.  Inside a block, m_b DISTINCT
+    rows are drawn by successive sampling in proportion to f (Gumbel-top-k on
+    log f), and each selected row gets weight 1/S.  m_b <= ceil(G_b) <= number
+    of nonzero fractions in the block, so the draw is always possible.
+
+    Biased: the inclusion probability pi_i of successive sampling is not
+    m_b f_i / G_b.  It flattens the weights (large fractions under-included,
+    small ones over-included).  The bias vanishes for L = 1 (= round{S}) and
+    when m_b <= 1 (a single draw is exactly proportional).
+    """
+    a, F, R = _split(scores, s)
+    c = scores.shape[-1]
+    nb = -(-c // L)
+    f = torch.diff(F, dim=-1, prepend=torch.zeros_like(F[..., :1])).clamp_min(0.0)
+    m, _, _ = _block_counts(F, L, u)
+    fb = F.new_zeros(f.shape[:-1] + (nb * L,))
+    fb[..., :c] = f
+    fb = fb.view(f.shape[:-1] + (nb, L))
+    g = -torch.log(-torch.log(torch.rand(fb.shape, device=f.device, generator=gen).clamp(1e-12, 1 - 1e-7)))
+    keys = torch.where(fb > 0, torch.log(fb.clamp_min(1e-30)) + g, torch.full_like(fb, float("-inf")))
+    rank = keys.argsort(dim=-1, descending=True).argsort(dim=-1)            # 0 = best key
+    sel = (rank < m.unsqueeze(-1)) & (fb > 0)
+    e = sel.float().view(f.shape[:-1] + (nb * L,))[..., :c]
     return a + e
 
 
@@ -315,10 +336,10 @@ def decode_attend(scores: torch.Tensor, value: torch.Tensor, m: Method, gen):
         n = sysround_counts(scores, m.s, u)
     elif m.decoder == "sys":
         n = syssample_counts(scores, m.s, u)
-    elif m.decoder == "strat":
-        n = strat_counts(scores, m.s, u, gen)
     elif m.decoder == "grp":
         n = group_counts(scores, m.s, m.group, u, gen)
+    elif m.decoder == "grpnr":
+        n = group_nr_counts(scores, m.s, m.group, u, gen)
     else:
         raise ValueError(m.decoder)
 
@@ -401,6 +422,13 @@ def sysround_attention_forward(module, query, key, value, attention_mask, scalin
             st.err_sq_sum += float((err * err).sum())
             st.cos_sum += float(cos.sum())
             st.err_n += err.numel()
+            if ctl.oracle_repeats > 1 and m.decoder != "dense":
+                acc = approx.clone()
+                for _ in range(ctl.oracle_repeats - 1):
+                    acc += decode_attend(scores, value, m, gen)[0]
+                errk = (acc / ctl.oracle_repeats - exact).norm(dim=-1) / exact_norm
+                st.meanK_err_sum += float(errk.sum())
+                st.meanK_n += errk.numel()
             pl = st.per_layer_err.setdefault(layer, [0.0, 0])
             pl[0] += float(err.sum())
             pl[1] += err.numel()

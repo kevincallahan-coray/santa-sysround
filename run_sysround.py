@@ -41,6 +41,9 @@ def parse_args(argv=None):
     p.add_argument("--max-examples", type=int, default=100)
     p.add_argument("--max-input-tokens", type=int, default=32768, help="refuse longer prompts")
     p.add_argument("--max-new-tokens", type=int, default=None)
+    p.add_argument("--oracle-repeats", type=int, default=1,
+                   help="oracle: also average K independent draws per step and report "
+                        "rel_err_of_meanK (falls ~1/sqrt(K) if unbiased; levels off at the bias)")
     p.add_argument("--seed", type=int, default=1690)
     p.add_argument("--dtype", choices=["auto", "bfloat16", "float16"], default="auto",
                    help="auto: bfloat16 where the GPU supports it (Ampere+), float16 otherwise "
@@ -147,6 +150,7 @@ def main(argv=None):
     if len({m.label for m in methods}) != len(methods):
         raise ValueError("duplicate method labels")
     CONTROLLER.init_stats([m.label for m in methods])
+    CONTROLLER.oracle_repeats = max(1, args.oracle_repeats)
 
     tok, model = load_model(args.model, args.dtype)
     rows = load_rows(args.dataset, args.max_examples)
@@ -207,7 +211,7 @@ def main(argv=None):
             row = {"task": args.task, "mode": args.mode, "method": m.label, "decoder": m.decoder,
                    "s": m.s, "offset": m.offset, "examples": i + 1,
                    "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
-                   "seed": args.seed, "dtype": str(model.dtype).replace("torch.", ""),
+                   "seed": args.seed, "oracle_repeats": args.oracle_repeats, "dtype": str(model.dtype).replace("torch.", ""),
                    "gpu": torch.cuda.get_device_name(0)}
             if args.mode == "e2e":
                 row["score"] = round(sum(scores[m.label]) / len(scores[m.label]), 4)

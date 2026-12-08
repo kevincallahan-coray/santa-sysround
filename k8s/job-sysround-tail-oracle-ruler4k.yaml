@@ -1,10 +1,14 @@
-# Oracle comparison of the tail-sampling decoders against systematic rounding,
-# on real Llama-3.1-8B attention (dense trajectory, no compounding).
-#   round{S}   floor(x) + systematic rounding of the fractions (baseline)
-#   strat{S}   floor(x) + one draw per unit window of the fraction tail (idea 1, corrected)
-#   grp{S}     floor(x) + systematic rounding over blocks of L=32 fractions, iid inside (idea 2)
-#   grp{S}l8   same with L=8
-# All are unbiased; this measures their error and V rows at matched S.
+# Oracle comparison of idea 2 (floor(x) + block-systematic tail) with and without
+# replacement, against systematic rounding, on real Llama-3.1-8B attention
+# (dense trajectory, no compounding).  25 examples per RULER-4K task, first 32
+# decode steps each.
+#   round{S}       systematic rounding (baseline; unbiased)
+#   grp{S}         blocks of L=32, iid draws inside a block (unbiased)
+#   grpnr{S}       blocks of L=32, draws WITHOUT replacement (biased; hardware-friendly)
+#   grpnr128l8 / grpnr128l128   block-size ablation
+# --oracle-repeats 8: rel_err_of_meanK is the error of the mean of 8 draws.  For
+# an unbiased decoder it is about rel_err_mean / sqrt(8); a biased one stays
+# above that, and the excess estimates the bias on real attention.
 # Results: /shared/ruler/results/sysround/tail_oracle_4096/<task>/
 apiVersion: batch/v1
 kind: Job
@@ -68,7 +72,7 @@ spec:
               python run_sysround.py --mode "$MODE" \
                 --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
                 --model "$MODEL" --max-examples "$N_EXAMPLES" --max-input-tokens 4096 \
-                --methods "$METHODS"
+                --methods "$METHODS" --oracle-repeats 8 --max-new-tokens 32
           env:
             # completions must equal the number of tasks listed here
             - name: TASK_LIST
@@ -78,7 +82,7 @@ spec:
             - name: RUN_NAME
               value: tail_oracle_4096
             - name: METHODS
-              value: "full,round32,round64,round128,round256,strat32,strat64,strat128,strat256,grp32,grp64,grp128,grp256,grp64l8,grp128l8"
+              value: "full,round64,round128,round256,grp64,grp128,grp256,grpnr64,grpnr128,grpnr256,grpnr128l8,grpnr128l128"
             - name: N_EXAMPLES
               value: "25"
             - name: MODEL

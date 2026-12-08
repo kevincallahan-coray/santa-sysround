@@ -27,45 +27,56 @@ within sampling noise. That match is the "performs as expected" check. The
 rounding form makes the deterministic and stochastic rows explicit and needs
 no searchsorted.
 
-## Deterministic integer part + sampled tail (`strat`, `grp`)
+## Deterministic integer part + block-sampled tail (`grp`, `grpnr`)
 
 Split `x_i = a_i + f_i` with `a_i = floor(x_i)` (always taken) and `f_i ∈ [0,1)`.
-The tail budget `R = S − Σa_i = Σf_i` is an integer. Let `F` be the cumulative
-sum of `f`. A tail scheme is unbiased iff `E[extra_i] = f_i`.
+The tail budget `R = S − Σa_i = Σf_i` is an integer. A tail scheme is unbiased
+iff `E[extra_i] = f_i`. (`round{S}` already has this form, because
+`floor(A_i + F_i + u) = A_i + floor(F_i + u)`, with systematic rounding on the
+fractions.)
 
-`round{S}` already has this form: `floor(A_i + F_i + u) = A_i + floor(F_i + u)`
-for integer `A_i`, so systematic rounding of `x` is `a` plus systematic rounding
-of `f`. The two new schemes change only how the tail is drawn.
+Blocks of `L` consecutive fractions (default `L = 32`) have mass
+`G_b = Σ_{i∈b} f_i ∈ [0, L)`. Systematic rounding of the block masses with
+offset `u` gives `m_b ∈ {floor(G_b), ceil(G_b)}`, with `Σ m_b = R` and
+`E[m_b] = G_b`. Then:
 
-- **Idea 1, as first proposed:** at each crossing, draw one row from the rows
-  since the last crossing, in proportion to their fractions. This is
-  **biased**: each set gets exactly one draw whatever its mass, and the row
-  that straddles a crossing counts its whole fraction in only one set. In
-  exact-expectation checks (`C=300`, `S=32`), `E[extra_i]` was off by up to
-  0.25 and the output by 2–4%. Weighting by softmax of the fractions is worse:
-  up to 0.85 off, and 6–14% on the output.
-- **Idea 1, corrected (`strat{S}`):** the crossings `k − u` cut `[0, R)` into `R`
-  unit windows (the head and tail windows join). Each window gets one draw at
-  a uniform point inside it, so a straddling row is weighted by the part of
-  its fraction that lies inside the window. This is exactly unbiased: it is
-  stratified sampling of the tail.
-- **Idea 2 (`grp{S}`, `grp{S}l{L}`, L=32 by default):** block masses
-  `G_b = Σ_{i∈b} f_i ∈ [0, L)` get systematic rounding, giving `m_b` draws per
-  block. Each block then takes `m_b` iid draws in proportion to its
-  fractions. This is unbiased because `E[m_b] = G_b`, but only with draws in
-  proportion to `f`; softmax of `f` is biased (same size as above). `L = 1` is
-  exactly `round{S}`.
+- **`grp{S}[l{L}]`, with replacement:** `m_b` iid draws in proportion to `f`
+  inside the block. Unbiased, since `E[e_i] = G_b · f_i / G_b`. Drawing in
+  proportion to softmax(f) instead would be biased.
+- **`grpnr{S}[l{L}]`, without replacement** (easier in hardware): `m_b` distinct
+  rows by successive sampling in proportion to `f` (Gumbel-top-k). Biased:
+  successive sampling flattens inclusion probabilities, so large fractions
+  are under-included and small ones over-included. `L = 1` and blocks with
+  `m_b ≤ 1` are exact.
 
-On CPU with random `V` (tests/test_backend.py), all three unbiased tails have
-similar error. Systematic rounding is lowest, and `grp` rises above it as S
-grows (iid draws inside a block are noisier than a systematic grid).
-Real-attention numbers come from `k8s/job-sysround-tail-oracle-ruler4k.yaml`.
+`L = 1` reduces both to `round{S}` exactly, and the tests check this draw by
+draw.
+
+**How biased is `grpnr` (CPU, tests/grpnr_bias.py)?** Synthetic heads, `C = 4000`,
+20,000 draws per setting. Bias is `‖E[out] − exact‖ / ‖exact‖`; the MC noise
+floor is about the `round`/`grp` rows.
+
+| S | L | bias (scale 2 / scale 3) | bias ÷ single-draw error |
+|---|---|---|---|
+| 32 | 32 | 0.006 / 0.002 (at noise floor) | ≤0.01 |
+| 128 | 8 | 0.005 / 0.003 | 0.01–0.02 |
+| 128 | 32 | 0.024 / 0.004 | 0.04–0.06 |
+| 128 | 128 | 0.034 / 0.011 | 0.08–0.10 |
+| 512 | 32 | 0.021 / 0.003 | 0.07–0.12 |
+
+The bias grows with S (more blocks with `m_b ≥ 2`) and with L. It stays small
+next to the sampling noise: at worst bias² is about 1.5% of the MSE. Single-draw
+error of `grpnr` is lower than `grp` (no repeated rows) and close to `round`.
+The real-attention numbers come from
+`k8s/job-sysround-tail-oracle-ruler4k.yaml`, using `--oracle-repeats 8`:
+`rel_err_of_meanK` ≈ `rel_err_mean / √8` for an unbiased decoder, and the
+excess measures the bias.
 
 ## Files
 
 | file | role |
 |---|---|
-| `sysround_backend.py` | HF attention backend. Prefill is exact SDPA. Decode runs `full`, `round{S}[-mid]` (this method), `sys{S}[-mid]` (searchsorted reference), `strat{S}` or `grp{S}[l{L}]` (floor + tail). It counts K rows, V rows (union over the GQA group), nonzero rows per query head, and "deterministic" rows (x_i ≥ 1). |
+| `sysround_backend.py` | HF attention backend. Prefill is exact SDPA. Decode runs `full`, `round{S}[-mid]` (this method), `sys{S}[-mid]` (searchsorted reference), `grp{S}[l{L}]` or `grpnr{S}[l{L}]` (floor + block tail). It counts K rows, V rows (union over the GQA group), nonzero rows per query head, and "deterministic" rows (x_i ≥ 1). |
 | `run_sysround.py` | RULER runner. `e2e` uses a shared exact prefill, then each method decodes its own copy of the cache. `oracle` follows the dense trajectory and measures the per-step error of each variant. |
 | `validate_sysround.py` | GPU gate on the 8B model: manual loop == `generate`; oracle errors (full ≈ 0, round falls with S, round ≈ sys, round-mid == sys-mid); passkey. |
 | `tests/test_backend.py` | CPU test, also run at the start of every job by `setup_env.sh`. Checks: integer counts, Σ = S, floor/ceil, round(u) == sys(1−u) draw by draw, unbiasedness, error vs S. |
