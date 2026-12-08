@@ -74,7 +74,7 @@ spec:
             - name: RUN_NAME
               value: oracle_4096
             - name: METHODS
-              value: "full,round16,round32,round64,round128,round256,round512,sys16,sys32,sys64,sys128,sys256,sys512,round128-mid,sys128-mid"
+              value: "full,round16,round32,round64,round128,round256,round512,sys16,sys32,sys64,sys128,sys256,sys512"
             - name: N_EXAMPLES
               value: "25"
             - name: MODEL

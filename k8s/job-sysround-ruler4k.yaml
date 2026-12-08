@@ -78,7 +78,7 @@ spec:
             - name: RUN_NAME
               value: e2e_4096
             - name: METHODS
-              value: "full,round128,sys128,round128-mid"
+              value: "full,round128,sys128"
             - name: N_EXAMPLES
               value: "100"
             - name: MODEL

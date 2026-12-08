@@ -62,7 +62,7 @@ kubectl apply -f k8s\job-sysround-oracle-ruler4k.yaml
 scripts\fetch-results.bat
 ```
 
-The RULER job runs `full,round128,sys128,round128-mid` on 100 examples × 4 tasks.
+The RULER job runs `full,round128,sys128` on 100 examples × 4 tasks.
 Anchors from adaptive-SANTA on the same data:
 
 | | fwe | niah_multivalue | qa_1 |
