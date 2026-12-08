@@ -81,7 +81,7 @@ excess measures the bias.
 | `validate_sysround.py` | GPU gate on the 8B model: manual loop == `generate`; oracle errors (full ≈ 0, round falls with S, round ≈ sys, round-mid == sys-mid); passkey. |
 | `tests/test_backend.py` | CPU test, also run at the start of every job by `setup_env.sh`. Checks: integer counts, Σ = S, floor/ceil, round(u) == sys(1−u) draw by draw, unbiasedness, error vs S. |
 | `ruler_metrics.py` | RULER substring scoring (copied from hybridKV). |
-| `setup_env.sh` | venv in `/tmp`; prints the GPU; runs the CPU test. |
+| `setup_env.sh` | venv in `/tmp`; caps CPU threads to the pod limit; picks the torch wheel for the GPU; runs the CPU test only when `RUN_CPU_TESTS=1` (validate Job). |
 | `k8s/` | Finite Jobs: validate, RULER e2e, oracle sweep, results export. |
 | `scripts/fetch-results.bat` | Pulls results to `.\results\sysround` through the export Job's log. |
 

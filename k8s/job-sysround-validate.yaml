@@ -52,6 +52,8 @@ spec:
               cd /repo
               python validate_sysround.py --model "$MODEL"
           env:
+            - name: RUN_CPU_TESTS
+              value: "1"
             - name: MODEL
               value: meta-llama/Meta-Llama-3.1-8B-Instruct
             - name: HF_TOKEN
