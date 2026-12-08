@@ -46,7 +46,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="meta-llama/Meta-Llama-3.1-8B-Instruct")
     a = p.parse_args()
-    tok, model = rs.load_model(a.model, "bfloat16")
+    tok, model = rs.load_model(a.model, "auto")
     ids, key = passkey_prompt(tok)
     ids = ids.cuda()
     n = ids.shape[-1]

@@ -1,6 +1,9 @@
 # Correctness gate for the sysround harness on Llama-3.1-8B-Instruct.  Must end with
 #   SYSROUND VALIDATION: PASS
 # before any RULER job is launched.  Finite Job, no sleeps.
+# Allows Volta/Turing (compute 7.x) for wider scheduling; there the model runs in
+# float16 (no native bf16), which is fine for this correctness gate.  The RULER and
+# oracle Jobs stay on Ampere+ so their bf16 scores match the adaptive-SANTA anchors.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -21,7 +24,7 @@ spec:
                     values: ["20000"]
                   - key: nvidia.com/gpu.compute.major
                     operator: Gt
-                    values: ["7"]
+                    values: ["6"]
       initContainers:
         - name: clone
           image: alpine/git

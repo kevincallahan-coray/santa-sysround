@@ -42,7 +42,9 @@ def parse_args(argv=None):
     p.add_argument("--max-input-tokens", type=int, default=32768, help="refuse longer prompts")
     p.add_argument("--max-new-tokens", type=int, default=None)
     p.add_argument("--seed", type=int, default=1690)
-    p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    p.add_argument("--dtype", choices=["auto", "bfloat16", "float16"], default="auto",
+                   help="auto: bfloat16 where the GPU supports it (Ampere+), float16 otherwise "
+                        "(Volta/Turing).  float16 scores are not comparable to bfloat16 anchors.")
     return p.parse_args(argv)
 
 
@@ -105,7 +107,16 @@ def greedy(model, cache, first_tok, n_prompt, max_new, stops):
     return toks
 
 
+def resolve_dtype(name):
+    """bfloat16 needs compute capability >= 8 natively; fall back to float16 below that."""
+    if name != "auto":
+        return name
+    return "bfloat16" if torch.cuda.get_device_capability()[0] >= 8 else "float16"
+
+
 def load_model(name, dtype):
+    dtype = resolve_dtype(dtype)
+    print(f"dtype={dtype} capability={torch.cuda.get_device_capability()}", flush=True)
     register_backend()
     tok = AutoTokenizer.from_pretrained(name, token=os.getenv("HF_TOKEN"))
     model = AutoModelForCausalLM.from_pretrained(
@@ -196,7 +207,8 @@ def main(argv=None):
             row = {"task": args.task, "mode": args.mode, "method": m.label, "decoder": m.decoder,
                    "s": m.s, "offset": m.offset, "examples": i + 1,
                    "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
-                   "seed": args.seed}
+                   "seed": args.seed, "dtype": str(model.dtype).replace("torch.", ""),
+                   "gpu": torch.cuda.get_device_name(0)}
             if args.mode == "e2e":
                 row["score"] = round(sum(scores[m.label]) / len(scores[m.label]), 4)
                 row["decode_seconds"] = round(secs[m.label], 1)
