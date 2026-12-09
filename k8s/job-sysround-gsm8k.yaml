@@ -1,0 +1,120 @@
+# GSM8K test (all 1319 problems), 8-shot chain of thought, Llama-3.1-8B-Instruct,
+# full KV cache.  Dense plus round / grp / grpnr at S = 32, 128, 512.  Shared
+# prefill, paired per problem; greedy, up to 512 new tokens, exact-match on the
+# number after "The final answer is".  12 shards (index = shard) of 110 problems;
+# each pod builds the prompts itself (prepare_gsm8k.py, deterministic).
+# Results: /shared/ruler/results/sysround/gsm8k/shard<k>/
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-gsm8k
+spec:
+  completionMode: Indexed
+  completions: 12
+  parallelism: 12
+  backoffLimitPerIndex: 1
+  maxFailedIndexes: 12
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: nvidia.com/gpu.memory
+                    operator: Gt
+                    values: ["20000"]
+                  - key: nvidia.com/gpu.compute.major
+                    operator: Gt
+                    values: ["7"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              SHARD=$JOB_COMPLETION_INDEX
+              PER=$(( (N_EXAMPLES + SHARDS - 1) / SHARDS ))
+              TASK=gsm8k
+              DATA=/tmp/gsm8k/test.jsonl
+              OUT=/shared/ruler/results/sysround/$RUN_NAME/shard$SHARD
+              mkdir -p "$OUT"
+              source /repo/setup_env.sh
+              cd /repo
+              python prepare_gsm8k.py --out "$DATA" --model "$MODEL"
+              python run_sysround.py --mode "$MODE" \
+                --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
+                --model "$MODEL" --max-examples "$PER" --example-offset $((SHARD * PER)) --max-input-tokens 4096 \
+                --methods "$METHODS"
+          env:
+            # completions must equal SHARDS
+            - name: SHARDS
+              value: "12"
+            - name: MODE
+              value: e2e
+            - name: RUN_NAME
+              value: gsm8k
+            - name: METHODS
+              value: "full,round32,grp32,grpnr32,round128,grp128,grpnr128,round512,grp512,grpnr512"
+            - name: N_EXAMPLES
+              value: "1319"
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            # GPU-bound; 8B bf16 load peaks ~16 GB host RAM (limit/request <= 1.2).
+            requests:
+              cpu: "2"
+              memory: 20Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "2"
+              memory: 24Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi

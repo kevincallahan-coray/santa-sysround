@@ -5,7 +5,25 @@ def _clean(text: str) -> str:
     return re.sub(r"[\x00-\x1f]", "\n", text).strip().lower()
 
 
+_NUM = r"-?\d+(?:\.\d+)?"
+
+
+def gsm8k_answer(pred: str):
+    """Number after the last "final answer is", else the last number in the text."""
+    text = pred.replace(",", "")
+    m = re.findall(r"final answer is[:\s]*\$?\s*(" + _NUM + ")", text, flags=re.I)
+    if m:
+        return m[-1]
+    nums = re.findall(_NUM, text)
+    return nums[-1] if nums else None
+
+
 def score_prediction(pred: str, refs, metric: str) -> float:
+    if metric == "gsm8k":
+        ans = gsm8k_answer(pred)
+        if ans is None or not refs:
+            return 0.0
+        return 1.0 if abs(float(ans) - float(str(refs[0]).replace(",", ""))) < 1e-6 else 0.0
     pred = _clean(pred)
     refs = [str(r).lower() for r in refs]
     if not refs:
@@ -23,6 +41,8 @@ def metric_for_task(task: str) -> str:
         return "part"
     if task in {"fwe", "niah_multivalue"}:
         return "all"
+    if task == "gsm8k":
+        return "gsm8k"
     raise ValueError(f"Unsupported task for this first experiment: {task}")
 
 
