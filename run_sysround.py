@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import json
 import os
 import pathlib
@@ -39,6 +40,9 @@ def parse_args(argv=None):
     p.add_argument("--model", default="meta-llama/Meta-Llama-3.1-8B-Instruct")
     p.add_argument("--methods", required=True, help="comma-separated method labels")
     p.add_argument("--max-examples", type=int, default=100)
+    p.add_argument("--example-offset", type=int, default=0,
+                   help="skip this many dataset rows first (to shard a task across pods). "
+                        "Seeds use the global row index, so shards reproduce an unsharded run.")
     p.add_argument("--max-input-tokens", type=int, default=32768, help="refuse longer prompts")
     p.add_argument("--max-new-tokens", type=int, default=None)
     p.add_argument("--oracle-repeats", type=int, default=1,
@@ -57,9 +61,10 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
-def load_rows(path, n):
+def load_rows(path, n, offset=0):
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for _, line in zip(range(n), f)]
+        lines = itertools.islice(f, offset, offset + n)
+        return [json.loads(line) for line in lines]
 
 
 def ruler_ids(tok, rec, max_tokens):
@@ -173,7 +178,7 @@ def main(argv=None):
     CONTROLLER.oracle_repeats = max(1, args.oracle_repeats)
 
     tok, model = load_model(args.model, args.dtype)
-    rows = load_rows(args.dataset, args.max_examples)
+    rows = load_rows(args.dataset, args.max_examples, args.example_offset)
     max_new = args.max_new_tokens or RULER_TOKENS.get(args.task, 64)
     stops = stop_ids(model, tok)
     print(f"model={args.model} gpu={torch.cuda.get_device_name(0)} mode={args.mode} "
@@ -189,6 +194,7 @@ def main(argv=None):
     secs = {m.label: 0.0 for m in methods}
 
     for i, rec in enumerate(rows):
+        gi = args.example_offset + i                  # global row index
         ids = ruler_ids(tok, rec, args.max_input_tokens).to(model.device)
         n = ids.shape[-1]
         lengths.append(n)
@@ -196,7 +202,7 @@ def main(argv=None):
         cache, first = prefill(model, ids, args.prefill_chunk)
 
         if args.mode == "oracle":
-            CONTROLLER.set_oracle(methods, args.seed + i)
+            CONTROLLER.set_oracle(methods, args.seed + gi)
             toks = greedy(model, cache, first, n, max_new, stops)
             pred = tok.decode(toks, skip_special_tokens=True).strip()
             sc = 100.0 * score_prediction(pred, rec.get("outputs", []), metric)
@@ -210,7 +216,7 @@ def main(argv=None):
                 cache = None
                 torch.cuda.empty_cache()          # the GPU copy is unreferenced now
             for j, m in enumerate(methods):
-                CONTROLLER.set_method(m, args.seed + 7919 * i + j)
+                CONTROLLER.set_method(m, args.seed + 7919 * gi + j)
                 c = clone_cache(model, layers)
                 t0 = time.time()
                 toks = greedy(model, c, first, n, max_new, stops)
@@ -220,7 +226,7 @@ def main(argv=None):
                 sc = 100.0 * score_prediction(pred, rec.get("outputs", []), metric)
                 scores[m.label].append(sc)
                 pred_files[m.label].write(json.dumps({
-                    "index": rec.get("index", i), "prompt_tokens": n, "pred": pred,
+                    "index": rec.get("index", gi), "prompt_tokens": n, "pred": pred,
                     "score": sc, "method": m.label, "answers": rec.get("outputs"),
                 }) + "\n")
                 pred_files[m.label].flush()
@@ -234,7 +240,7 @@ def main(argv=None):
         summary = []
         for m in methods:
             row = {"task": args.task, "mode": args.mode, "method": m.label, "decoder": m.decoder,
-                   "s": m.s, "offset": m.offset, "examples": i + 1,
+                   "s": m.s, "offset": m.offset, "examples": i + 1, "example_offset": args.example_offset,
                    "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
                    "seed": args.seed, "oracle_repeats": args.oracle_repeats, "dtype": str(model.dtype).replace("torch.", ""),
                    "gpu": torch.cuda.get_device_name(0)}
