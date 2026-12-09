@@ -44,6 +44,12 @@ def parse_args(argv=None):
     p.add_argument("--oracle-repeats", type=int, default=1,
                    help="oracle: also average K independent draws per step and report "
                         "rel_err_of_meanK (falls ~1/sqrt(K) if unbiased; levels off at the bias)")
+    p.add_argument("--prefill-chunk", type=int, default=0,
+                   help="prefill the prompt in chunks of this many tokens (0 = all at once). "
+                        "Cuts prefill activation memory for long contexts.")
+    p.add_argument("--offload-cache", action="store_true",
+                   help="e2e: keep the shared prefill KV cache in pinned CPU memory and copy it "
+                        "to the GPU per method, so only one KV cache is on the GPU at a time.")
     p.add_argument("--seed", type=int, default=1690)
     p.add_argument("--dtype", choices=["auto", "bfloat16", "float16"], default="auto",
                    help="auto: bfloat16 where the GPU supports it (Ampere+), float16 otherwise "
@@ -75,10 +81,16 @@ def cache_layers(cache):
 
 
 def clone_cache(model, layers):
+    """Fresh GPU copy of the shared prefill cache (layers may live on GPU or pinned CPU)."""
     cache = DynamicCache(config=model.config)
     for i, (k, v) in enumerate(layers):
-        cache.update(k.clone(), v.clone(), i)
+        cache.update(k.to(model.device, copy=True), v.to(model.device, copy=True), i)
     return cache
+
+
+def offload_layers(layers):
+    """Move the shared prefill cache to pinned CPU memory (frees its GPU copy)."""
+    return [(k.to("cpu").pin_memory(), v.to("cpu").pin_memory()) for k, v in layers]
 
 
 def stop_ids(model, tok):
@@ -89,10 +101,18 @@ def stop_ids(model, tok):
 
 
 @torch.inference_mode()
-def prefill(model, ids):
+def prefill(model, ids, chunk=0):
+    """Exact prefill.  With chunk > 0 the prompt is fed in pieces through the cache;
+    every piece has >= 2 tokens so it never takes the q_len == 1 decode path."""
     CONTROLLER.oracle_variants = None
     cache = DynamicCache(config=model.config)
-    out = model(input_ids=ids, past_key_values=cache, use_cache=True, logits_to_keep=1)
+    n = ids.shape[-1]
+    starts = list(range(0, n, chunk)) if chunk and n > chunk else [0]
+    if len(starts) > 1 and n - starts[-1] < 2:
+        starts.pop()
+    ends = starts[1:] + [n]
+    for s0, e0 in zip(starts, ends):
+        out = model(input_ids=ids[:, s0:e0], past_key_values=cache, use_cache=True, logits_to_keep=1)
     return cache, out.logits[0, -1].argmax().item()
 
 
@@ -173,7 +193,7 @@ def main(argv=None):
         n = ids.shape[-1]
         lengths.append(n)
         torch.cuda.reset_peak_memory_stats()
-        cache, first = prefill(model, ids)
+        cache, first = prefill(model, ids, args.prefill_chunk)
 
         if args.mode == "oracle":
             CONTROLLER.set_oracle(methods, args.seed + i)
@@ -184,6 +204,11 @@ def main(argv=None):
                   f"pred={pred[:80]!r}", flush=True)
         else:
             layers = cache_layers(cache)
+            if args.offload_cache:
+                layers = offload_layers(layers)
+                del cache
+                cache = None
+                torch.cuda.empty_cache()          # the GPU copy is unreferenced now
             for j, m in enumerate(methods):
                 CONTROLLER.set_method(m, args.seed + 7919 * i + j)
                 c = clone_cache(model, layers)
