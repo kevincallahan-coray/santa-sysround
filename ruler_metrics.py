@@ -18,7 +18,27 @@ def gsm8k_answer(pred: str):
     return nums[-1] if nums else None
 
 
+_INT = r"-?\d[\d,]*"
+
+
+def gsm8k_paper_answer(pred: str):
+    """arXiv 2605.01910, Table 23: the last non-empty line, else the final 25
+    whitespace-separated tokens; take the first integer-looking token there
+    (commas allowed, optional leading minus)."""
+    lines = [ln for ln in pred.splitlines() if ln.strip()]
+    for chunk in ([lines[-1]] if lines else []) + [" ".join(pred.split()[-25:])]:
+        m = re.search(_INT, chunk)
+        if m:
+            return m.group().replace(",", "")
+    return None
+
+
 def score_prediction(pred: str, refs, metric: str) -> float:
+    if metric == "gsm8k_paper":
+        ans = gsm8k_paper_answer(pred)
+        if ans is None or not refs:
+            return 0.0
+        return 1.0 if abs(float(ans) - float(str(refs[0]).replace(",", ""))) < 1e-6 else 0.0
     if metric == "gsm8k":
         ans = gsm8k_answer(pred)
         if ans is None or not refs:
@@ -41,8 +61,8 @@ def metric_for_task(task: str) -> str:
         return "part"
     if task in {"fwe", "niah_multivalue"}:
         return "all"
-    if task == "gsm8k":
-        return "gsm8k"
+    if task in ("gsm8k", "gsm8k_paper"):
+        return task
     raise ValueError(f"Unsupported task for this first experiment: {task}")
 
 

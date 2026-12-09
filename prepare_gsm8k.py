@@ -36,6 +36,15 @@ def solution(answer):
     return f"{steps}\nThe final answer is {gold(answer)}."
 
 
+PAPER_SYSTEM = ("You are a precise mathematician. Explain your reasoning step by step, "
+                "then output ONLY the final number on a new line.")
+
+
+def paper_messages(question):
+    """arXiv 2605.01910, Table 23 (Llama 8B): zero-shot, system prompt, question as the user turn."""
+    return [{"role": "system", "content": PAPER_SYSTEM}, {"role": "user", "content": question}]
+
+
 def messages(train, question, shots):
     msgs = []
     for ex in train[:shots]:
@@ -49,6 +58,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True)
     p.add_argument("--shots", type=int, default=8)
+    p.add_argument("--style", choices=["8shot", "paper"], default="8shot",
+                   help="paper = zero-shot with the system prompt of arXiv 2605.01910 Table 23")
     p.add_argument("--model", default="meta-llama/Meta-Llama-3.1-8B-Instruct")
     a = p.parse_args()
     from transformers import AutoTokenizer
@@ -59,7 +70,8 @@ def main():
     n_tok = []
     with open(out, "w", encoding="utf-8") as f:
         for i, ex in enumerate(test):
-            text = tok.apply_chat_template(messages(train, ex["question"], a.shots), tokenize=False,
+            msgs = paper_messages(ex["question"]) if a.style == "paper" else messages(train, ex["question"], a.shots)
+            text = tok.apply_chat_template(msgs, tokenize=False,
                                            add_generation_prompt=True)
             n_tok.append(len(tok(text, add_special_tokens=False)["input_ids"]))
             f.write(json.dumps({"index": i, "input": text, "outputs": [gold(ex["answer"])]}) + "\n")

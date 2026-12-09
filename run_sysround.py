@@ -28,7 +28,7 @@ sys.path.insert(0, str(HERE))
 
 from sysround_backend import BACKEND_NAME, CONTROLLER, parse_method, register_backend  # noqa: E402
 
-RULER_TOKENS = {"fwe": 50, "niah_multivalue": 128, "qa_1": 32, "qa_2": 32, "gsm8k": 512}
+RULER_TOKENS = {"fwe": 50, "niah_multivalue": 128, "qa_1": 32, "qa_2": 32, "gsm8k": 512, "gsm8k_paper": 1024}
 
 
 def parse_args(argv=None):
@@ -55,6 +55,13 @@ def parse_args(argv=None):
                    help="e2e: keep the shared prefill KV cache in pinned CPU memory and copy it "
                         "to the GPU per method, so only one KV cache is on the GPU at a time.")
     p.add_argument("--seed", type=int, default=1690)
+    p.add_argument("--temperature", type=float, default=0.0,
+                   help="0 = greedy.  >0 samples tokens (HF order: repetition penalty, temperature, "
+                        "top-p).  The token sampler is seeded per (seed, example) and is the same for "
+                        "every method, so methods differ only through attention.")
+    p.add_argument("--top-p", type=float, default=1.0)
+    p.add_argument("--repetition-penalty", type=float, default=1.0,
+                   help="HF semantics: over prompt + generated tokens, logit/p if > 0 else logit*p")
     p.add_argument("--dtype", choices=["auto", "bfloat16", "float16"], default="auto",
                    help="auto: bfloat16 where the GPU supports it (Ampere+), float16 otherwise "
                         "(Volta/Turing).  float16 scores are not comparable to bfloat16 anchors.")
@@ -118,18 +125,54 @@ def prefill(model, ids, chunk=0):
     ends = starts[1:] + [n]
     for s0, e0 in zip(starts, ends):
         out = model(input_ids=ids[:, s0:e0], past_key_values=cache, use_cache=True, logits_to_keep=1)
-    return cache, out.logits[0, -1].argmax().item()
+    return cache, out.logits[0, -1].float().clone()
+
+
+class Sampler:
+    """Next-token choice: greedy (temperature 0) or HF-style sampling."""
+
+    def __init__(self, temperature=0.0, top_p=1.0, rep=1.0, prompt_ids=None, vocab=None, seed=0, device="cuda"):
+        self.t, self.top_p, self.rep = temperature, top_p, rep
+        self.seen = None
+        if rep != 1.0:
+            self.seen = torch.zeros(vocab, dtype=torch.bool, device=device)
+            self.seen[prompt_ids.reshape(-1)] = True
+        self.gen = None
+        if temperature > 0:
+            self.gen = torch.Generator(device=device)
+            self.gen.manual_seed(seed)
+
+    def __call__(self, logits):
+        logits = logits.float()
+        if self.seen is not None:
+            pen = torch.where(logits > 0, logits / self.rep, logits * self.rep)
+            logits = torch.where(self.seen[: logits.shape[-1]], pen, logits)
+        if self.t <= 0:
+            tok = int(logits.argmax())
+        else:
+            probs = torch.softmax(logits / self.t, dim=-1)
+            if self.top_p < 1.0:
+                p, idx = probs.sort(descending=True)
+                drop = (p.cumsum(-1) - p) >= self.top_p      # keep the smallest prefix with mass >= top_p
+                p = p.masked_fill(drop, 0.0)
+                probs = torch.zeros_like(probs).scatter_(-1, idx, p)
+            tok = int(torch.multinomial(probs, 1, generator=self.gen))
+        if self.seen is not None:
+            self.seen[tok] = True
+        return tok
 
 
 @torch.inference_mode()
-def greedy(model, cache, first_tok, n_prompt, max_new, stops):
-    toks = [first_tok]
+def greedy(model, cache, first_logits, n_prompt, max_new, stops, pick=None):
+    """Decode from the prefill logits; pick=None is greedy (argmax)."""
+    pick = pick or (lambda lg: int(lg.argmax()))
+    toks = [pick(first_logits)]
     dev = model.device
     while len(toks) < max_new and toks[-1] not in stops:
         pos = n_prompt + len(toks) - 1
         out = model(input_ids=torch.tensor([[toks[-1]]], device=dev), past_key_values=cache,
                     position_ids=torch.tensor([[pos]], device=dev), use_cache=True)
-        toks.append(out.logits[0, -1].argmax().item())
+        toks.append(pick(out.logits[0, -1]))
     if toks and toks[-1] in stops:
         toks = toks[:-1]
     return toks
@@ -192,6 +235,7 @@ def main(argv=None):
     t_start = time.time()
     lengths = []
     secs = {m.label: 0.0 for m in methods}
+    gen_len = {m.label: [] for m in methods}
 
     for i, rec in enumerate(rows):
         gi = args.example_offset + i                  # global row index
@@ -218,16 +262,19 @@ def main(argv=None):
             for j, m in enumerate(methods):
                 CONTROLLER.set_method(m, args.seed + 7919 * gi + j)
                 c = clone_cache(model, layers)
+                pick = Sampler(args.temperature, args.top_p, args.repetition_penalty, ids,
+                               model.config.vocab_size, args.seed * 1_000_003 + gi, model.device)
                 t0 = time.time()
-                toks = greedy(model, c, first, n, max_new, stops)
+                toks = greedy(model, c, first, n, max_new, stops, pick)
                 secs[m.label] += time.time() - t0
+                gen_len[m.label].append(len(toks))
                 del c
                 pred = tok.decode(toks, skip_special_tokens=True).strip()
                 sc = 100.0 * score_prediction(pred, rec.get("outputs", []), metric)
                 scores[m.label].append(sc)
                 pred_files[m.label].write(json.dumps({
                     "index": rec.get("index", gi), "prompt_tokens": n, "pred": pred,
-                    "score": sc, "method": m.label, "answers": rec.get("outputs"),
+                    "score": sc, "method": m.label, "answers": rec.get("outputs"), "gen_tokens": len(toks),
                 }) + "\n")
                 pred_files[m.label].flush()
                 print(f"[{m.label} {i+1}/{len(rows)}] n={n} score={sc:.1f} pred={pred[:80]!r}", flush=True)
@@ -242,7 +289,10 @@ def main(argv=None):
             row = {"task": args.task, "mode": args.mode, "method": m.label, "decoder": m.decoder,
                    "s": m.s, "offset": m.offset, "examples": i + 1, "example_offset": args.example_offset,
                    "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
-                   "seed": args.seed, "oracle_repeats": args.oracle_repeats, "dtype": str(model.dtype).replace("torch.", ""),
+                   "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p,
+                   "repetition_penalty": args.repetition_penalty, "max_new_tokens": max_new,
+                   "mean_gen_tokens": round(sum(gen_len[m.label]) / max(len(gen_len[m.label]), 1), 1),
+                   "oracle_repeats": args.oracle_repeats, "dtype": str(model.dtype).replace("torch.", ""),
                    "gpu": torch.cuda.get_device_name(0)}
             if args.mode == "e2e":
                 row["score"] = round(sum(scores[m.label]) / len(scores[m.label]), 4)
