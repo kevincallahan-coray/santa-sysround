@@ -56,13 +56,7 @@ spec:
               source /repo/setup_env.sh
               cd /repo
               D="python tests/diag_32k.py --data $DATA --out $OUT"
-              $D --load map --attn ours --kernel any --chunk 4096
-              $D --load legacy --attn ours --kernel any --chunk 4096
-              $D --load map --attn sdpa --kernel any --chunk 4096
-              $D --load map --attn ours --kernel efficient --chunk 4096
-              $D --load map --attn ours --kernel flash --chunk 4096
-              $D --load map --attn ours --kernel cudnn --chunk 4096
-              $D --load map --attn ours --kernel math --chunk 1024
+              $D --load map --attn ours --kernel any --chunk 4096 --clone-test
               echo ===== RESULTS; cat $OUT
           env:
             - name: MODEL
@@ -82,11 +76,11 @@ spec:
             # pinned 32K prefill cache is ~4 GB of host RAM.
             requests:
               cpu: 1200m
-              memory: 18Gi
+              memory: 10Gi
               nvidia.com/gpu: "1"
             limits:
               cpu: 1440m
-              memory: 21Gi
+              memory: 12Gi
               nvidia.com/gpu: "1"
           volumeMounts:
             - name: repo

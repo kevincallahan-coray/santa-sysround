@@ -29,6 +29,7 @@ ap.add_argument("--attn", choices=["ours", "sdpa"], default="ours")
 ap.add_argument("--kernel", choices=["any", "math", "efficient", "flash", "cudnn"], default="any")
 ap.add_argument("--chunk", type=int, default=4096)
 ap.add_argument("--out", default="")
+ap.add_argument("--clone-test", action="store_true")
 ap.add_argument("--model", default="meta-llama/Meta-Llama-3.1-8B-Instruct")
 a = ap.parse_args()
 tag = f"[load={a.load} attn={a.attn} kernel={a.kernel} chunk={a.chunk} row={a.row}]"
@@ -91,7 +92,39 @@ with torch.inference_mode(), ctx:
             ok = False
             break
     say(tag, f"n={n} prefill {time.time()-t0:.1f}s ok={ok} peak={torch.cuda.max_memory_allocated()/2**30:.1f}GiB")
-    if ok:
+    if ok and a.clone_test:
+        first = out.logits[0, -1].float().clone()
+        t1 = torch.tensor([[int(first.argmax())]], device=model.device)
+        pos = torch.tensor([[n]], device=model.device)
+
+        def attrs(c):
+            lay = c.layers[0]
+            return {k: (tuple(v.shape) if torch.is_tensor(v) else v) for k, v in vars(lay).items()}
+
+        layers = R.cache_layers(cache)
+        say(tag, "orig", type(cache.layers[0]).__name__, attrs(cache), "seq", cache.get_seq_length())
+        k0 = layers[0][0]
+        say(tag, "layers[0] k", tuple(k0.shape), k0.dtype, "contig", k0.is_contiguous(),
+            "storage_elems", k0.untyped_storage().nbytes() // k0.element_size())
+        off = R.offload_layers(layers)
+        say(tag, "offload k equal:", bool(torch.equal(off[0][0], k0.cpu())),
+            "finite:", all(bool(torch.isfinite(k).all() and torch.isfinite(v).all()) for k, v in off))
+        ref = model(input_ids=t1, past_key_values=cache, position_ids=pos, use_cache=True).logits[0, -1].float()
+        say(tag, "orig step1 finite", bool(torch.isfinite(ref).all()), "top", repr(tok.decode([int(ref.argmax())])))
+        del cache, layers, k0, out
+        torch.cuda.empty_cache()
+        for name in ["clone_offload", "clone_offload_again"]:
+            c = R.clone_cache(model, off)
+            say(tag, name, type(c.layers[0]).__name__, attrs(c), "seq", c.get_seq_length())
+            lg = model(input_ids=t1, past_key_values=c, position_ids=pos, use_cache=True).logits[0, -1].float()
+            say(tag, name, "step1 finite", bool(torch.isfinite(lg).all()),
+                "top", repr(tok.decode([int(lg.nan_to_num(-1e9).argmax())])),
+                "max|diff| vs orig", float((lg - ref).abs().max()))
+            toks = R.greedy(model, c, first, n, 16, R.stop_ids(model, tok))
+            say(tag, name, "greedy:", repr(tok.decode(toks, skip_special_tokens=True)))
+            del c
+            torch.cuda.empty_cache()
+    elif ok:
         toks = R.greedy(model, cache, out.logits[0, -1].float().clone(), n, 16, R.stop_ids(model, tok))
         say(tag, "dense:", repr(tok.decode(toks, skip_special_tokens=True)), "gold", rec.get("outputs"))
 say(tag, "DONE")
