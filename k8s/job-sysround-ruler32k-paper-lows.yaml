@@ -1,0 +1,127 @@
+# Low-budget companion to job-sysround-ruler32k-paper.yaml: the same 32K RULER setup
+# (4 tasks x 500 prompts, exact prefill, greedy, 64 new tokens, paper scoring, seed
+# 1690), methods round S and grp / grpnr at L = 32/64/128 for S = 4/8/16/32 (28 methods),
+# because S >= 64 was near dense.  Dense is not rerun: compare against the dense run
+# in ruler32k_paper (same prompts, greedy).
+# Results: /shared/ruler/results/sysround/ruler32k_paper_lows/<task>/shard<k>/
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-ruler32k-paper-lows
+spec:
+  completionMode: Indexed
+  completions: 40
+  parallelism: 40
+  backoffLimitPerIndex: 1
+  maxFailedIndexes: 40
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  # GPU types that stayed well above NRP's 40% GPU-use floor
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S"]
+                  # This node's A10 gave NaN logits mid-decode and illegal memory
+                  # accesses on 2 of 2 runs; the same code was clean on other A10s.
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["hcc-nrp-shor-c6017.unl.edu"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              SHARD=$((JOB_COMPLETION_INDEX % SHARDS))
+              read -r -a TASKS <<< "$TASK_LIST"
+              TASK=${TASKS[$((JOB_COMPLETION_INDEX / SHARDS))]}
+              PER=$(( (N_EXAMPLES + SHARDS - 1) / SHARDS ))
+              DATA=/shared/ruler/data/32768_500/$TASK/validation.jsonl
+              OUT=/shared/ruler/results/sysround/$RUN_NAME/$TASK/shard$SHARD
+              test -s "$DATA"
+              mkdir -p "$OUT"
+              source /repo/setup_env.sh
+              cd /repo
+              python run_sysround.py --mode e2e \
+                --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
+                --model "$MODEL" --max-examples "$PER" --example-offset $((SHARD * PER)) \
+                --max-input-tokens 32768 --prefill-chunk 4096 --offload-cache \
+                --methods "$METHODS" --seed 1690 --max-new-tokens 64 --metric-style paper
+          env:
+            # completions must equal SHARDS x (number of tasks in TASK_LIST)
+            - name: SHARDS
+              value: "10"
+            - name: TASK_LIST
+              value: "fwe niah_multivalue qa_1 qa_2"
+            - name: RUN_NAME
+              value: ruler32k_paper_lows
+            - name: METHODS
+              value: "round4,round8,round16,round32,grp4l32,grpnr4l32,grp8l32,grpnr8l32,grp16l32,grpnr16l32,grp32l32,grpnr32l32,grp4l64,grpnr4l64,grp8l64,grpnr8l64,grp16l64,grpnr16l64,grp32l64,grpnr32l64,grp4l128,grpnr4l128,grp8l128,grpnr8l128,grp16l128,grpnr16l128,grp32l128,grpnr32l128"
+            - name: N_EXAMPLES
+              value: "500"
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            # Requests sized to real use (NRP also checks CPU/memory use against
+            # requests): one Python thread; weights load straight to the GPU; the
+            # pinned 32K prefill cache is ~4 GB of host RAM.
+            requests:
+              cpu: 1200m
+              memory: 8Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: 1440m
+              memory: 9830Mi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
