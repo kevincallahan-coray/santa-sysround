@@ -1,0 +1,101 @@
+# Diagnostic for the 32K failure (dense output '!!!', then CUDA illegal memory
+# access in round64): one fwe prompt on an A10, one process per configuration,
+# CUDA_LAUNCH_BLOCKING=1 so the fault points at the right kernel.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-diag-32k
+spec:
+  completionMode: Indexed
+  completions: 1
+  parallelism: 1
+  backoffLimitPerIndex: 0
+  maxFailedIndexes: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  # GPU types that stayed well above NRP's 40% GPU-use floor
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values: ["NVIDIA-A10"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -uo pipefail
+              DATA=/shared/ruler/data/32768_500/fwe/validation.jsonl
+              source /repo/setup_env.sh
+              cd /repo
+              export CUDA_LAUNCH_BLOCKING=1
+              python tests/diag_32k.py --data $DATA --load map --chunk 4096 --offload 2>&1 | grep -v Warning | tail -15
+              python tests/diag_32k.py --data $DATA --load legacy --chunk 4096 --offload 2>&1 | grep -v Warning | tail -15
+              python tests/diag_32k.py --data $DATA --load map --chunk 4096 2>&1 | grep -v Warning | tail -15
+              python tests/diag_32k.py --data $DATA --load map --chunk 2048 --offload 2>&1 | grep -v Warning | tail -15
+          env:
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            # Requests sized to real use (NRP also checks CPU/memory use against
+            # requests): one Python thread; weights load straight to the GPU; the
+            # pinned 32K prefill cache is ~4 GB of host RAM.
+            requests:
+              cpu: 1200m
+              memory: 18Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: 1440m
+              memory: 21Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
