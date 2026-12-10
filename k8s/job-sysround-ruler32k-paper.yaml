@@ -35,6 +35,11 @@ spec:
                   - key: nvidia.com/gpu.product
                     operator: In
                     values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S"]
+                  # This node's A10 gave NaN logits mid-decode and illegal memory
+                  # accesses on 2 of 2 runs; the same code was clean on other A10s.
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["hcc-nrp-shor-c6017.unl.edu"]
       initContainers:
         - name: clone
           image: alpine/git

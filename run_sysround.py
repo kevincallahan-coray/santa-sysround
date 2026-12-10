@@ -153,6 +153,11 @@ class Sampler:
 
     def __call__(self, logits):
         logits = logits.float()
+        if not bool(torch.isfinite(logits).all()):
+            # Seen on one A10 node (NaN mid-decode, then illegal memory access): fail
+            # the pod loudly instead of scoring '!!!' (argmax of NaN) as an answer.
+            raise RuntimeError(f"non-finite logits on {os.uname().nodename} "
+                               f"(faulty GPU?); refusing to score garbage")
         if self.seen is not None:
             pen = torch.where(logits > 0, logits / self.rep, logits * self.rep)
             logits = torch.where(self.seen[: logits.shape[-1]], pen, logits)
