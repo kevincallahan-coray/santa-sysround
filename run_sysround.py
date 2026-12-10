@@ -62,6 +62,11 @@ def parse_args(argv=None):
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--repetition-penalty", type=float, default=1.0,
                    help="HF semantics: over prompt + generated tokens, logit/p if > 0 else logit*p")
+    p.add_argument("--batch-size", type=int, default=1,
+                   help="e2e: decode this many examples together per method (left-padded). "
+                        "1 = the original one-at-a-time path.  >1 keeps the GPU busy on fast "
+                        "GPUs with slow host CPUs.  Token sampling stays seeded per example; "
+                        "attention sampling is seeded per (batch, method).")
     p.add_argument("--dtype", choices=["auto", "bfloat16", "float16"], default="auto",
                    help="auto: bfloat16 where the GPU supports it (Ampere+), float16 otherwise "
                         "(Volta/Turing).  float16 scores are not comparable to bfloat16 anchors.")
@@ -178,6 +183,128 @@ def greedy(model, cache, first_logits, n_prompt, max_new, stops, pick=None):
     return toks
 
 
+class BatchSampler:
+    """Sampler for a batch of rows: same HF order as Sampler (repetition penalty,
+    temperature, top-p), one torch.Generator per row seeded per example, so a row's
+    token draws do not depend on which other rows share its batch.  Draws by
+    inverse CDF over the sorted (top-p truncated) distribution."""
+
+    def __init__(self, temperature, top_p, rep, prompt_ids, vocab, seeds, device):
+        self.t, self.top_p, self.rep, self.device = temperature, top_p, rep, device
+        self.seen = None
+        if rep != 1.0:
+            self.seen = torch.zeros(len(prompt_ids), vocab, dtype=torch.bool, device=device)
+            for r, ids in enumerate(prompt_ids):
+                self.seen[r, ids.reshape(-1).to(device)] = True
+        self.gens = []
+        if temperature > 0:
+            for sd in seeds:
+                g = torch.Generator(device=device)
+                g.manual_seed(sd)
+                self.gens.append(g)
+
+    def keep(self, slots):
+        if self.seen is not None:
+            self.seen = self.seen[torch.tensor(slots, device=self.seen.device)]
+        if self.gens:
+            self.gens = [self.gens[i] for i in slots]
+
+    def __call__(self, logits):
+        logits = logits.float()
+        v = logits.shape[-1]
+        if self.seen is not None:
+            pen = torch.where(logits > 0, logits / self.rep, logits * self.rep)
+            logits = torch.where(self.seen[:, :v], pen, logits)
+        if self.t <= 0:
+            tok = logits.argmax(dim=-1)
+        else:
+            p, idx = torch.softmax(logits / self.t, dim=-1).sort(dim=-1, descending=True)
+            if self.top_p < 1.0:
+                drop = (p.cumsum(-1) - p) >= self.top_p      # keep the smallest prefix with mass >= top_p
+                p = p.masked_fill(drop, 0.0)
+            cdf = p.cumsum(dim=-1)
+            u = torch.cat([torch.rand(1, device=self.device, generator=g) for g in self.gens])
+            pos = torch.searchsorted(cdf, (u.unsqueeze(-1) * cdf[:, -1:]).contiguous(), right=True)
+            tok = idx.gather(-1, pos.clamp_max(v - 1)).squeeze(-1)
+        if self.seen is not None:
+            self.seen.scatter_(1, tok.unsqueeze(-1), True)
+        return tok
+
+
+def left_pad(id_list, pad_id, device):
+    """Left-pad 1-D prompts.  Returns ids [B,N], mask [B,N] (1 = real), lengths."""
+    lens = [int(x.shape[-1]) for x in id_list]
+    n = max(lens)
+    ids = torch.full((len(id_list), n), pad_id, dtype=torch.long, device=device)
+    mask = torch.zeros((len(id_list), n), dtype=torch.long, device=device)
+    for r, x in enumerate(id_list):
+        ids[r, n - lens[r]:] = x.reshape(-1).to(device)
+        mask[r, n - lens[r]:] = 1
+    return ids, mask, lens
+
+
+@torch.inference_mode()
+def prefill_batch(model, ids, mask):
+    """Exact batched prefill with left padding.  Padded K/V entries are zeroed so
+    nothing computed at pad positions can leak (they are also masked)."""
+    CONTROLLER.oracle_variants = None
+    cache = DynamicCache(config=model.config)
+    pos = (mask.cumsum(-1) - 1).clamp_min(0)
+    out = model(input_ids=ids, attention_mask=mask, position_ids=pos, past_key_values=cache,
+                use_cache=True, logits_to_keep=1)
+    pad = (mask == 0)[:, None, :, None]
+    for k, v in cache_layers(cache):
+        k.masked_fill_(pad, 0)
+        v.masked_fill_(pad, 0)
+    return cache, out.logits[:, -1].float().clone()
+
+
+def select_rows(cache, slots_t):
+    """Keep only batch rows slots_t of a DynamicCache (in place)."""
+    if hasattr(cache, "layers"):
+        for lay in cache.layers:
+            lay.keys = lay.keys.index_select(0, slots_t)
+            lay.values = lay.values.index_select(0, slots_t)
+    else:
+        for i in range(len(cache.key_cache)):
+            cache.key_cache[i] = cache.key_cache[i].index_select(0, slots_t)
+            cache.value_cache[i] = cache.value_cache[i].index_select(0, slots_t)
+
+
+@torch.inference_mode()
+def decode_batch(model, cache, first_logits, mask, lens, max_new, stops, pick):
+    """Batched counterpart of greedy(): same stopping rule per row (stop token not
+    kept, at most max_new tokens).  Finished rows are dropped from the batch."""
+    dev = model.device
+    b = first_logits.shape[0]
+    toks = [[] for _ in range(b)]
+    active = list(range(b))                       # batch slot -> original row
+    pos = torch.tensor(lens, device=dev)
+    tok = pick(first_logits)
+    while True:
+        keep = []
+        for slot, t in enumerate(tok.tolist()):
+            r = active[slot]
+            if t in stops:
+                continue
+            toks[r].append(t)
+            if len(toks[r]) < max_new:
+                keep.append(slot)
+        if not keep:
+            return toks
+        if len(keep) < len(active):
+            kt = torch.tensor(keep, device=dev)
+            select_rows(cache, kt)
+            mask, pos, tok = mask.index_select(0, kt), pos.index_select(0, kt), tok.index_select(0, kt)
+            pick.keep(keep)
+            active = [active[k] for k in keep]
+        mask = torch.cat([mask, mask.new_ones(len(active), 1)], dim=1)
+        out = model(input_ids=tok.unsqueeze(-1), attention_mask=mask, position_ids=pos.unsqueeze(-1),
+                    past_key_values=cache, use_cache=True)
+        pos = pos + 1
+        tok = pick(out.logits[:, -1])
+
+
 def resolve_dtype(name):
     """bfloat16 needs compute capability >= 8 natively; fall back to float16 below that."""
     if name != "auto":
@@ -236,6 +363,70 @@ def main(argv=None):
     lengths = []
     secs = {m.label: 0.0 for m in methods}
     gen_len = {m.label: [] for m in methods}
+
+    def write_summary(done):
+        summary = []
+        for m in methods:
+            row = {"task": args.task, "mode": args.mode, "method": m.label, "decoder": m.decoder,
+                   "s": m.s, "offset": m.offset, "examples": done, "example_offset": args.example_offset,
+                   "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
+                   "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p,
+                   "repetition_penalty": args.repetition_penalty, "max_new_tokens": max_new,
+                   "mean_gen_tokens": round(sum(gen_len[m.label]) / max(len(gen_len[m.label]), 1), 1),
+                   "oracle_repeats": args.oracle_repeats, "dtype": str(model.dtype).replace("torch.", ""),
+                   "gpu": torch.cuda.get_device_name(0), "batch_size": args.batch_size}
+            if args.mode == "e2e":
+                row["score"] = round(sum(scores[m.label]) / len(scores[m.label]), 4)
+                row["decode_seconds"] = round(secs[m.label], 1)
+            row.update(CONTROLLER.stats[m.label].as_dict())
+            summary.append(row)
+        write_csv(out_dir / ("summary.csv" if args.mode == "e2e" else "oracle_summary.csv"), summary)
+
+    if args.batch_size > 1:
+        if args.mode != "e2e" or args.prefill_chunk or args.offload_cache:
+            raise ValueError("--batch-size > 1 supports e2e without --prefill-chunk/--offload-cache")
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else min(stops)
+        for b0 in range(0, len(rows), args.batch_size):
+            batch = rows[b0:b0 + args.batch_size]
+            gis = [args.example_offset + b0 + r for r in range(len(batch))]
+            id_list = [ruler_ids(tok, rec, args.max_input_tokens) for rec in batch]
+            ids, mask, lens = left_pad(id_list, pad_id, model.device)
+            lengths.extend(lens)
+            torch.cuda.reset_peak_memory_stats()
+            cache, first = prefill_batch(model, ids, mask)
+            layers = cache_layers(cache)
+            for j, m in enumerate(methods):
+                CONTROLLER.set_method(m, args.seed + 7919 * gis[0] + j)
+                c = clone_cache(model, layers)
+                pick = BatchSampler(args.temperature, args.top_p, args.repetition_penalty, id_list,
+                                    model.config.vocab_size, [args.seed * 1_000_003 + gi for gi in gis],
+                                    model.device)
+                t0 = time.time()
+                outs = decode_batch(model, c, first, mask.clone(), lens, max_new, stops, pick)
+                secs[m.label] += time.time() - t0
+                del c
+                for r, rec in enumerate(batch):
+                    gen_len[m.label].append(len(outs[r]))
+                    pred = tok.decode(outs[r], skip_special_tokens=True).strip()
+                    sc = 100.0 * score_prediction(pred, rec.get("outputs", []), metric)
+                    scores[m.label].append(sc)
+                    pred_files[m.label].write(json.dumps({
+                        "index": rec.get("index", gis[r]), "prompt_tokens": lens[r], "pred": pred,
+                        "score": sc, "method": m.label, "answers": rec.get("outputs"),
+                        "gen_tokens": len(outs[r]),
+                    }) + "\n")
+                pred_files[m.label].flush()
+                done = b0 + len(batch)
+                print(f"[{m.label} {done}/{len(rows)}] batch={len(batch)} "
+                      f"acc_so_far={sum(scores[m.label]) / len(scores[m.label]):.1f} "
+                      f"mean_gen={sum(gen_len[m.label][-len(batch):]) / len(batch):.0f} "
+                      f"secs={time.time() - t0:.0f}", flush=True)
+            del layers, cache
+            print(f"  batch {b0 // args.batch_size + 1} done ({b0 + len(batch)}/{len(rows)}); "
+                  f"peak_gpu_gib={torch.cuda.max_memory_allocated()/2**30:.1f} "
+                  f"elapsed={time.time()-t_start:.0f}s", flush=True)
+            write_summary(b0 + len(batch))
+        rows = []                                  # skip the one-at-a-time loop below
 
     for i, rec in enumerate(rows):
         gi = args.example_offset + i                  # global row index

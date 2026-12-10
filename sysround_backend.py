@@ -108,7 +108,8 @@ class Stats:
     per_layer_err: dict = field(default_factory=dict)
 
     def as_dict(self):
-        self.v_rows, self.nnz, self.det_rows = int(self.v_rows), int(self.nnz), int(self.det_rows)
+        self.k_rows, self.v_rows = int(self.k_rows), int(self.v_rows)
+        self.nnz, self.det_rows = int(self.nnz), int(self.det_rows)
         e = max(self.events, 1)
         qe = max(self.qhead_events, 1)
         out = {
@@ -380,11 +381,24 @@ def _grouped_scores(query, key, scaling, attention_mask):
     return scores
 
 
-def _record(st: Stats, g, c, info):
-    # Row counts stay as device tensors (no GPU->CPU sync per layer); as_dict converts.
-    st.events += g
-    st.k_rows += c * g
-    st.v_rows = st.v_rows + info["v_rows"].sum()
+def _real_keys(attention_mask, b, c):
+    """Number of real (unpadded) keys summed over the batch: a device tensor when
+    a padding mask is present (no sync), else the python int b * c."""
+    if attention_mask is None:
+        return b * c
+    mk = attention_mask[..., -1, :]
+    if mk.dtype == torch.bool:
+        return mk.reshape(b, -1).sum()
+    return (mk.reshape(b, -1) == 0).sum()
+
+
+def _record(st: Stats, g, c, info, b=1):
+    """c: real keys summed over the batch (int or device tensor); b: batch rows.
+    Row counts stay as device tensors (no GPU->CPU sync per layer); as_dict converts."""
+    st.events += g * b
+    st.k_rows = st.k_rows + c * g
+    v = info["v_rows"]
+    st.v_rows = st.v_rows + (v.sum() if torch.is_tensor(v) else v)
     if info["nnz"] is not None:
         st.qhead_events += info["nnz"].numel()
         st.nnz = st.nnz + info["nnz"].sum()
@@ -400,12 +414,13 @@ def sysround_attention_forward(module, query, key, value, attention_mask, scalin
     if query.shape[-2] != 1:
         return sdpa_attention_forward(module, query, key, value, attention_mask,
                                       scaling=scaling, dropout=dropout, **kwargs)
-    if query.shape[0] != 1:
-        raise ValueError("sysround backend supports batch size 1 only")
+    # Batched decode: rows are independent; left padding is masked to -inf, so
+    # padded keys get zero mass and zero samples.  Stats count only real keys.
     layer = int(getattr(module, "layer_idx", -1))
     b, h, _, d = query.shape
     g = key.shape[1]
     c = key.shape[-2]
+    creal = _real_keys(attention_mask, b, c)
 
     if ctl.oracle_variants is not None:
         out, _ = sdpa_attention_forward(module, query, key, value, attention_mask,
@@ -419,7 +434,7 @@ def sysround_attention_forward(module, query, key, value, attention_mask, scalin
             err = (approx - exact).norm(dim=-1) / exact_norm
             cos = F.cosine_similarity(approx, exact, dim=-1)
             st = ctl.stats[m.label]
-            _record(st, g, c, info)
+            _record(st, g, creal, info, b)
             st.err_sum += float(err.sum())
             st.err_sq_sum += float((err * err).sum())
             st.cos_sum += float(cos.sum())
@@ -439,12 +454,12 @@ def sysround_attention_forward(module, query, key, value, attention_mask, scalin
     m = ctl.method
     st = ctl.stats[m.label]
     if m.decoder == "dense":
-        _record(st, g, c, {"v_rows": torch.full((1,), c * g), "nnz": None})
+        _record(st, g, creal, {"v_rows": creal * g, "nnz": None}, b)
         return sdpa_attention_forward(module, query, key, value, attention_mask,
                                       scaling=scaling, dropout=dropout, **kwargs)
     scores = _grouped_scores(query, key, scaling, attention_mask)
     out, info = decode_attend(scores, value, m, ctl.generator(query.device))
-    _record(st, g, c, info)
+    _record(st, g, creal, info, b)
     out = out.reshape(b, h, 1, d).transpose(1, 2).contiguous().to(value.dtype)
     return out, None
 
