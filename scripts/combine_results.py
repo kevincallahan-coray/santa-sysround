@@ -31,11 +31,33 @@ for f in glob.glob(os.path.join(root, "gsm8k_paper_b", "*", "run*", "shard*", "*
         g[d["method"]][run][d["index"]] = d["score"]
 # RULER: r[(task, method)][index]
 r = defaultdict(dict)
-for f in glob.glob(os.path.join(root, "ruler32k_paper", "*", "shard*", "*.jsonl")):
+for f in glob.glob(os.path.join(root, "ruler32k_paper*", "*", "shard*", "*.jsonl")):
     task = os.path.basename(os.path.dirname(os.path.dirname(f)))
     for line in open(f, encoding="utf-8"):
         d = json.loads(line)
         r[(task, d["method"])][d["index"]] = d["score"]
+
+# V-access statistics from summary.csv, pooled over shards / runs / tasks and
+# weighted by decode events: K rows = keys scored (the full context), V rows =
+# value rows fetched per KV head (union over its GQA query heads).
+vk = defaultdict(lambda: [0.0, 0.0, 0.0])          # (bench, method) -> [events, K, V]
+for bench, pat in [("gsm8k", os.path.join(root, "gsm8k_paper_b", "*", "run*", "shard*", "summary.csv")),
+                   ("ruler", os.path.join(root, "ruler32k_paper*", "*", "shard*", "summary.csv"))]:
+    for f in glob.glob(pat):
+        for row in csv.DictReader(open(f, encoding="utf-8")):
+            e = float(row["events"])
+            acc = vk[(bench, row["method"])]
+            acc[0] += e
+            acc[1] += float(row["mean_K_rows"]) * e
+            acc[2] += float(row["mean_V_rows"]) * e
+
+
+def vstats(bench, m):
+    e, k, v = vk.get((bench, m), (0, 0, 0))
+    if not e:
+        return {}
+    return {f"{bench}_V_pct": round(100 * v / k, 3), f"{bench}_V_rows": round(v / e, 1),
+            f"{bench}_K_rows": round(k / e, 0)}
 
 for m, runs in g.items():
     assert len(runs) == 3 and all(len(s) == 1319 for s in runs.values()), m
@@ -69,13 +91,16 @@ for m in methods:
         dense = st.mean(sum(r[(t, "full")].values()) / 500 for t in TASKS)
         row.update({f"ruler_{t}": round(per[t], 2) for t in TASKS})
         row.update({"ruler_avg": round(avg, 2), "ruler_vs_dense": round(avg - dense, 2)})
+    row.update(vstats("gsm8k", m))
+    row.update(vstats("ruler", m))
     rows.append(row)
 rows.insert(0, {"method": "paper (SDPA / dense)", "family": "paper",
                 **{f"ruler_{t}": PAPER_RULER[t] for t in TASKS},
                 "ruler_avg": round(st.mean(PAPER_RULER.values()), 2), "gsm8k_mean": PAPER_GSM["full"]})
 
 cols = ["method", "family", "S", "L", "gsm8k_mean", "gsm8k_sd", "gsm8k_vs_dense", "gsm8k_paper",
-        *[f"ruler_{t}" for t in TASKS], "ruler_avg", "ruler_vs_dense"]
+        *[f"ruler_{t}" for t in TASKS], "ruler_avg", "ruler_vs_dense",
+        "gsm8k_V_pct", "gsm8k_V_rows", "gsm8k_K_rows", "ruler_V_pct", "ruler_V_rows", "ruler_K_rows"]
 out = os.path.join(os.path.dirname(root.rstrip("/\\")), "combined_gsm8k_ruler32k")
 with open(out + ".csv", "w", newline="", encoding="utf-8") as f:
     w = csv.DictWriter(f, fieldnames=cols)
@@ -83,9 +108,10 @@ with open(out + ".csv", "w", newline="", encoding="utf-8") as f:
     w.writerows(rows)
 
 hdr = ["method", "S", "L", "GSM8K", "±sd", "Δ dense", "paper", "fwe", "NIAH-mv", "QA1", "QA2",
-       "RULER avg", "Δ dense"]
+       "RULER avg", "Δ dense", "GSM8K V%", "GSM8K V rows", "RULER V%", "RULER V rows"]
 keys = ["method", "S", "L", "gsm8k_mean", "gsm8k_sd", "gsm8k_vs_dense", "gsm8k_paper",
-        *[f"ruler_{t}" for t in TASKS], "ruler_avg", "ruler_vs_dense"]
+        *[f"ruler_{t}" for t in TASKS], "ruler_avg", "ruler_vs_dense",
+        "gsm8k_V_pct", "gsm8k_V_rows", "ruler_V_pct", "ruler_V_rows"]
 
 
 def fmt(k, v):
@@ -93,6 +119,10 @@ def fmt(k, v):
         return ""
     if k.endswith("vs_dense") and isinstance(v, float):
         return f"{v:+.2f}"
+    if k.endswith("V_pct") and isinstance(v, float):
+        return f"{v:.3g}"
+    if k.endswith("V_rows") and isinstance(v, float):
+        return f"{v:.1f}"
     return f"{v:.2f}" if isinstance(v, float) else str(v)
 
 
@@ -101,7 +131,9 @@ lines = ["# Paper-matched GSM8K and 32K RULER (Llama-3.1-8B-Instruct)", "",
          "mean ± sd over 3 runs (seeds 1690/2690/3690), batch 16. "
          "RULER 32K: fwe / niah_multivalue / qa_1 / qa_2, 500 prompts each, exact prefill, "
          "greedy, 64 new tokens, paper scoring, seed 1690. Δ dense is the paired difference "
-         "vs our own dense run. Blank = not run (RULER has no S=16/32).", "",
+         "vs our own dense run. V% = value rows fetched / keys in context (K is always read "
+         "in full); V rows = mean value rows fetched per KV head per decode step (union over "
+         "its 4 GQA query heads). Pooled over runs, shards and tasks. Blank = not run.", "",
          "| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
 for row in rows:
     lines.append("| " + " | ".join(fmt(k, row.get(k, "")) for k in keys) + " |")
