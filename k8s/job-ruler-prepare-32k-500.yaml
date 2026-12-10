@@ -1,0 +1,108 @@
+# Generate RULER synthetic data at 32K (Llama-3.1-8B-Instruct tokenizer and
+# meta-llama3 template), 500 samples per task (arXiv 2605.01910 averages its
+# long-context results over 500 prompts), seed 42 -- same recipe as the 100-sample
+# 32K data, only --num_samples changes.  One indexed CPU
+# pod per task.  Output: /shared/ruler/data/32768_500/<task>/validation.jsonl
+# Finite Job, no sleeps; no GPU.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruler-prepare-32k-500
+spec:
+  completionMode: Indexed
+  completions: 4
+  parallelism: 4
+  backoffLimitPerIndex: 1
+  maxFailedIndexes: 4
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: prepare
+          image: python:3.11-slim
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              read -r -a TASKS <<< "$TASK_LIST"
+              TASK=${TASKS[$JOB_COMPLETION_INDEX]}
+              SAVE=/shared/ruler/data/32768_500
+              export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 PYTHONUNBUFFERED=1
+              apt-get update -qq
+              apt-get install -y -qq git ca-certificates wget >/dev/null
+              python -m venv /tmp/ruler-venv
+              source /tmp/ruler-venv/bin/activate
+              python -m pip install -q --upgrade pip
+              python -m pip install -q \
+                "numpy<2" "scipy>=1.11,<1.14" "transformers==4.44.2" "huggingface_hub==0.23.4" \
+                nltk wonderwords tqdm pyyaml tenacity sentencepiece beautifulsoup4 html2text
+              git clone --depth 1 https://github.com/NVIDIA/RULER.git /tmp/RULER
+              cd /tmp/RULER/scripts/data/synthetic/json
+              case "$TASK" in
+                qa_*) bash download_qa_dataset.sh; test -s squad.json; test -s hotpotqa.json ;;
+                *)    python download_paulgraham_essay.py; test -s PaulGrahamEssays.json ;;
+              esac
+              cd /tmp/RULER/scripts/data
+              mkdir -p "$SAVE"
+              # Never accept stale output from an earlier failed run of this task.
+              rm -rf "$SAVE/$TASK"
+              echo "=== Preparing $TASK at 32768 ==="
+              python prepare.py \
+                --save_dir "$SAVE" \
+                --benchmark synthetic \
+                --task "$TASK" \
+                --tokenizer_path meta-llama/Meta-Llama-3.1-8B-Instruct \
+                --tokenizer_type hf \
+                --max_seq_length 32768 \
+                --model_template_type meta-llama3 \
+                --num_samples 500 \
+                --random_seed 42
+              FILE="$SAVE/$TASK/validation.jsonl"
+              test -s "$FILE"
+              LINES=$(wc -l < "$FILE")
+              echo "$TASK lines: $LINES"
+              if [ "$LINES" -ne 500 ]; then
+                echo "ERROR: expected 500 rows for $TASK but found $LINES" >&2
+                exit 1
+              fi
+              # Token lengths with the run's tokenizer: every prompt must fit in 32768.
+              python - "$FILE" <<'PY'
+              import json, os, sys
+              from transformers import AutoTokenizer
+              tok = AutoTokenizer.from_pretrained("meta-llama/Meta-Llama-3.1-8B-Instruct", token=os.getenv("HF_TOKEN"))
+              n = []
+              for line in open(sys.argv[1], encoding="utf-8"):
+                  r = json.loads(line)
+                  p = r.get("input") or r.get("prompt")
+                  n.append(len(tok(p + (r.get("answer_prefix") or ""), add_special_tokens=False)["input_ids"]))
+              print(f"tokens: min {min(n)} mean {sum(n)/len(n):.0f} max {max(n)}")
+              assert max(n) <= 32768, max(n)
+              PY
+              chmod -R g+rwX "$SAVE" || true
+              ls -lh "$FILE"
+          env:
+            # completions must equal the number of tasks listed here
+            - name: TASK_LIST
+              value: "fwe niah_multivalue qa_1 qa_2"
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+          resources:
+            requests:
+              cpu: "2"
+              memory: 10Gi
+            limits:
+              cpu: "2"
+              memory: 12Gi
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared

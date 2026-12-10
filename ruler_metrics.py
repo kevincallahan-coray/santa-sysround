@@ -33,7 +33,35 @@ def gsm8k_paper_answer(pred: str):
     return None
 
 
+def fwe_paper_score(pred: str, refs) -> float:
+    """arXiv 2605.01910, Table 25: gold words present in the output (case-insensitive
+    set match against the output's words), divided by 3."""
+    words = set(re.findall(r"[a-z0-9]+", pred.lower()))
+    gold = {str(r).lower() for r in refs}
+    return len(gold & words) / 3.0 if gold else 0.0
+
+
+def niah_mv_paper_score(pred: str, refs) -> float:
+    """arXiv 2605.01910, Table 25: the first four unique integers in the output;
+    credit = (# of them in the gold set) / 4.  List markers at the start of a line
+    ("1.", "2)") are not counted: Llama answers as a numbered list, and counting the
+    markers would cap dense at ~50%, far from the paper's dense 98.35."""
+    first = []
+    body = re.sub(r"(?m)^\s*\d+[.)]\s+", "", pred)
+    for n in re.findall(r"\d+", body):
+        if n not in first:
+            first.append(n)
+        if len(first) == 4:
+            break
+    gold = {str(r).strip() for r in refs}
+    return sum(n in gold for n in first) / 4.0 if gold else 0.0
+
+
 def score_prediction(pred: str, refs, metric: str) -> float:
+    if metric == "fwe_paper":
+        return fwe_paper_score(pred, refs)
+    if metric == "niah_mv_paper":
+        return niah_mv_paper_score(pred, refs)
     if metric == "gsm8k_paper":
         ans = gsm8k_paper_answer(pred)
         if ans is None or not refs:
@@ -56,7 +84,13 @@ def score_prediction(pred: str, refs, metric: str) -> float:
     raise ValueError(metric)
 
 
-def metric_for_task(task: str) -> str:
+def metric_for_task(task: str, style: str = "ruler") -> str:
+    """style="paper" uses arXiv 2605.01910's Table 25 rules for fwe and niah_multivalue
+    (qa is the same case-insensitive substring match either way)."""
+    if style == "paper" and task == "fwe":
+        return "fwe_paper"
+    if style == "paper" and task == "niah_multivalue":
+        return "niah_mv_paper"
     if task in {"qa_1", "qa_2"}:
         return "part"
     if task in {"fwe", "niah_multivalue"}:

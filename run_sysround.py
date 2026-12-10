@@ -62,6 +62,10 @@ def parse_args(argv=None):
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--repetition-penalty", type=float, default=1.0,
                    help="HF semantics: over prompt + generated tokens, logit/p if > 0 else logit*p")
+    p.add_argument("--metric-style", choices=["ruler", "paper"], default="ruler",
+                   help="paper: score fwe and niah_multivalue with arXiv 2605.01910's rules "
+                        "(fwe: gold words in the output's word set / 3; niah_multivalue: first "
+                        "4 unique integers in the gold set / 4).  qa is unchanged.")
     p.add_argument("--batch-size", type=int, default=1,
                    help="e2e: decode this many examples together per method (left-padded). "
                         "1 = the original one-at-a-time path.  >1 keeps the GPU busy on fast "
@@ -319,8 +323,8 @@ def load_model(name, dtype):
     tok = AutoTokenizer.from_pretrained(name, token=os.getenv("HF_TOKEN"))
     model = AutoModelForCausalLM.from_pretrained(
         name, token=os.getenv("HF_TOKEN"), dtype=getattr(torch, dtype),
-        attn_implementation=BACKEND_NAME, low_cpu_mem_usage=True,
-    ).cuda().eval()
+        attn_implementation=BACKEND_NAME, device_map="cuda",
+    ).eval()          # weights load straight to the GPU: host RAM stays ~2 GB, not 16
     return tok, model
 
 
@@ -337,7 +341,7 @@ def write_csv(path, rows):
 def main(argv=None):
     args = parse_args(argv)
     from ruler_metrics import metric_for_task, score_prediction
-    metric = metric_for_task(args.task)
+    metric = metric_for_task(args.task, args.metric_style)
 
     out_dir = pathlib.Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -372,6 +376,7 @@ def main(argv=None):
                    "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
                    "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p,
                    "repetition_penalty": args.repetition_penalty, "max_new_tokens": max_new,
+                   "metric": metric,
                    "mean_gen_tokens": round(sum(gen_len[m.label]) / max(len(gen_len[m.label]), 1), 1),
                    "oracle_repeats": args.oracle_repeats, "dtype": str(model.dtype).replace("torch.", ""),
                    "gpu": torch.cuda.get_device_name(0), "batch_size": args.batch_size}
@@ -482,6 +487,7 @@ def main(argv=None):
                    "mean_prompt_tokens": sum(lengths) / len(lengths), "model": args.model,
                    "seed": args.seed, "temperature": args.temperature, "top_p": args.top_p,
                    "repetition_penalty": args.repetition_penalty, "max_new_tokens": max_new,
+                   "metric": metric,
                    "mean_gen_tokens": round(sum(gen_len[m.label]) / max(len(gen_len[m.label]), 1), 1),
                    "oracle_repeats": args.oracle_repeats, "dtype": str(model.dtype).replace("torch.", ""),
                    "gpu": torch.cuda.get_device_name(0)}
