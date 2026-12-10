@@ -109,9 +109,11 @@ with torch.inference_mode(), ctx:
         off = R.offload_layers(layers)
         say(tag, "offload k equal:", bool(torch.equal(off[0][0], k0.cpu())),
             "finite:", all(bool(torch.isfinite(k).all() and torch.isfinite(v).all()) for k, v in off))
+        del layers, k0, out          # keep only the cache's own reference (a decode step copies it)
+        torch.cuda.empty_cache()
         ref = model(input_ids=t1, past_key_values=cache, position_ids=pos, use_cache=True).logits[0, -1].float()
         say(tag, "orig step1 finite", bool(torch.isfinite(ref).all()), "top", repr(tok.decode([int(ref.argmax())])))
-        del cache, layers, k0, out
+        del cache
         torch.cuda.empty_cache()
         for name in ["clone_offload", "clone_offload_again"]:
             c = R.clone_cache(model, off)
