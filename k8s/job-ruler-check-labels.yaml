@@ -1,0 +1,48 @@
+# Check the 32K RULER gold labels against the prompts (scripts/check_ruler_labels.py):
+# fwe gold == true top-3 words, niah/qa gold present in the prompt, and how dense's
+# misses break down.  CPU only, stdlib Python, prints to the log and exits.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ruler-check-labels
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests: {cpu: "250m", memory: 256Mi}
+            limits: {cpu: "250m", memory: 256Mi}
+      containers:
+        - name: check
+          image: python:3.11-slim
+          command: ["python", "/repo/scripts/check_ruler_labels.py",
+                    "/shared/ruler/data/32768_500", "/shared/ruler/results/sysround/ruler32k_paper"]
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "1", memory: 2Gi}
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+              readOnly: true
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
