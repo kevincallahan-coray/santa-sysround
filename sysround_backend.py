@@ -108,6 +108,7 @@ class Stats:
     per_layer_err: dict = field(default_factory=dict)
 
     def as_dict(self):
+        self.v_rows, self.nnz, self.det_rows = int(self.v_rows), int(self.nnz), int(self.det_rows)
         e = max(self.events, 1)
         qe = max(self.qhead_events, 1)
         out = {
@@ -380,13 +381,14 @@ def _grouped_scores(query, key, scaling, attention_mask):
 
 
 def _record(st: Stats, g, c, info):
+    # Row counts stay as device tensors (no GPU->CPU sync per layer); as_dict converts.
     st.events += g
     st.k_rows += c * g
-    st.v_rows += int(info["v_rows"].sum())
+    st.v_rows = st.v_rows + info["v_rows"].sum()
     if info["nnz"] is not None:
         st.qhead_events += info["nnz"].numel()
-        st.nnz += int(info["nnz"].sum())
-        st.det_rows += int(info["det"].sum())
+        st.nnz = st.nnz + info["nnz"].sum()
+        st.det_rows = st.det_rows + info["det"].sum()
 
 
 def sysround_attention_forward(module, query, key, value, attention_mask, scaling,
