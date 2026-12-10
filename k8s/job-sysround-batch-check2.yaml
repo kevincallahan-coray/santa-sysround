@@ -1,0 +1,122 @@
+# Second batched-decoding check, on the slow-CPU nodes whose RTX 3090 pods ran under 40%
+# with one-at-a-time decoding.
+#   EQUIV  tests/batch_equiv.py: teacher-forced logits, batch-1 vs padded batch vs an
+#          unpadded duplicate-batch control (bf16 noise floor) vs a deliberate
+#          position-id bug; plus zero counts on padded keys for every sampled decoder.
+#   D16/D32 batched paper sampling, 64 problems, 4 methods, batch 16 and 32 (GPU use).
+# Results: /shared/ruler/results/sysround/batch_check2/
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-batch-check2
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["k8s-chase-ci-07.calit2.optiputer.net", "knuron.calit2.optiputer.net", "suncave-8"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              DATA=/tmp/gsm8k/test_paper.jsonl
+              OUT=/shared/ruler/results/sysround/batch_check2
+              rm -rf "$OUT"; mkdir -p "$OUT"
+              source /repo/setup_env.sh
+              cd /repo
+              python prepare_gsm8k.py --style paper --out "$DATA" --model "$MODEL"
+              echo "cpu: $(grep -m1 'model name' /proc/cpuinfo)"
+              COMMON="--mode e2e --dataset $DATA --task gsm8k_paper --model $MODEL --max-input-tokens 4096 --max-new-tokens 1024 --seed 1690"
+              SAMPLE="--temperature 0.6 --top-p 0.95 --repetition-penalty 1.1"
+              phase() {   # phase <name> <args...>
+                local name=$1; shift
+                nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits -lms 1000 > "$OUT/util_$name.txt" &
+                local smi=$!
+                local t0=$(date +%s)
+                python run_sysround.py $COMMON --output-dir "$OUT/$name" "$@" > "$OUT/log_$name.txt" 2>&1 || { tail -40 "$OUT/log_$name.txt"; kill $smi; exit 1; }
+                kill $smi
+                local t1=$(date +%s)
+                awk -v n="$name" -v s=$((t1-t0)) '{x+=$1; k++} END{printf "PHASE %s wall=%ds gpu_util_mean=%.1f%% samples=%d\n", n, s, x/k, k}' "$OUT/util_$name.txt"
+                grep -h "peak_gpu" "$OUT/log_$name.txt" | tail -1
+                python - "$OUT/$name/summary.csv" <<'EOF'
+              import csv, sys
+              for r in csv.DictReader(open(sys.argv[1])):
+                  print(f"  {r['method']:>12} n={r['examples']} score={float(r['score']):.2f} "
+                        f"V_frac={float(r['V_frac_of_full']):.4f} mean_gen={r['mean_gen_tokens']} "
+                        f"decode_s={r['decode_seconds']}")
+              EOF
+              }
+              python tests/batch_equiv.py "$DATA" 16 48 2>&1 | grep -E "PADCOUNT|SUMMARY|^ *[0-9]+ +[0-9]+ +[0-9]+ \||idx|Error|Traceback|File \"" | tee "$OUT/equiv.txt"
+              phase D16 --methods full,round64,grp64l32,grpnr64l32 --max-examples 64 --batch-size 16 $SAMPLE
+              phase D32 --methods full,round64,grp64l32,grpnr64l32 --max-examples 64 --batch-size 32 $SAMPLE
+              echo "BATCH TEST DONE"
+          env:
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            requests:
+              cpu: "2"
+              memory: 20Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "2"
+              memory: 24Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
