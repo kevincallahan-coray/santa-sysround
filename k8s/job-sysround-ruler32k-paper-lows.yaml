@@ -26,10 +26,13 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                  # GPU types that stayed well above NRP's 40% GPU-use floor
+                  # A10/L4/L40/L40S stayed well above NRP's 40% GPU-use floor; A40/A6000/3090 added
+                  # (user request, 2026-12-10) while those were all busy.  At 32K each
+                  # decode step reads the full cache, so GPU work per token is large;
+                  # verified with the 2-pod check before scaling.
                   - key: nvidia.com/gpu.product
                     operator: In
-                    values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S"]
+                    values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S", "NVIDIA-A40", "NVIDIA-RTX-A6000", "NVIDIA-GeForce-RTX-3090"]
                   # This node's A10 gave NaN logits mid-decode and illegal memory
                   # accesses on 2 of 2 runs; the same code was clean on other A10s.
                   - key: kubernetes.io/hostname
