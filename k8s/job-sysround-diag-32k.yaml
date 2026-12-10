@@ -1,6 +1,6 @@
 # Diagnostic for the 32K failure (dense output '!!!', then CUDA illegal memory
 # access in round64): one fwe prompt on an A10, one process per configuration,
-# CUDA_LAUNCH_BLOCKING=1 so the fault points at the right kernel.
+# checks for NaN after every prefill chunk across load paths and SDPA kernels.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -51,13 +51,19 @@ spec:
             - |
               set -uo pipefail
               DATA=/shared/ruler/data/32768_500/fwe/validation.jsonl
+              OUT=/shared/ruler/diag/diag32k.txt
+              mkdir -p /shared/ruler/diag; rm -f $OUT
               source /repo/setup_env.sh
               cd /repo
-              export CUDA_LAUNCH_BLOCKING=1
-              python tests/diag_32k.py --data $DATA --load map --chunk 4096 --offload 2>&1 | grep -v Warning | tail -15
-              python tests/diag_32k.py --data $DATA --load legacy --chunk 4096 --offload 2>&1 | grep -v Warning | tail -15
-              python tests/diag_32k.py --data $DATA --load map --chunk 4096 2>&1 | grep -v Warning | tail -15
-              python tests/diag_32k.py --data $DATA --load map --chunk 2048 --offload 2>&1 | grep -v Warning | tail -15
+              D="python tests/diag_32k.py --data $DATA --out $OUT"
+              $D --load map --attn ours --kernel any --chunk 4096
+              $D --load legacy --attn ours --kernel any --chunk 4096
+              $D --load map --attn sdpa --kernel any --chunk 4096
+              $D --load map --attn ours --kernel efficient --chunk 4096
+              $D --load map --attn ours --kernel flash --chunk 4096
+              $D --load map --attn ours --kernel cudnn --chunk 4096
+              $D --load map --attn ours --kernel math --chunk 1024
+              echo ===== RESULTS; cat $OUT
           env:
             - name: MODEL
               value: meta-llama/Meta-Llama-3.1-8B-Instruct
