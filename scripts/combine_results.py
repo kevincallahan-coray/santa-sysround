@@ -101,7 +101,7 @@ rows.insert(0, {"method": "paper (SDPA / dense)", "family": "paper",
 cols = ["method", "family", "S", "L", "gsm8k_mean", "gsm8k_sd", "gsm8k_vs_dense", "gsm8k_paper",
         *[f"ruler_{t}" for t in TASKS], "ruler_avg", "ruler_vs_dense",
         "gsm8k_V_pct", "gsm8k_V_rows", "gsm8k_K_rows", "ruler_V_pct", "ruler_V_rows", "ruler_K_rows"]
-out = os.path.join(os.path.dirname(root.rstrip("/\\")), "combined_gsm8k_ruler32k")
+out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.dirname(root.rstrip("/\\")), "combined_gsm8k_ruler32k")
 with open(out + ".csv", "w", newline="", encoding="utf-8") as f:
     w = csv.DictWriter(f, fieldnames=cols)
     w.writeheader()
