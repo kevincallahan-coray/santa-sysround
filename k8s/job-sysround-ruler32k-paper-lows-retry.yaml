@@ -1,4 +1,4 @@
-# Retry of the 9 indexes of job-sysround-ruler32k-paper-lows that failed before
+# Retry (round 2: 16 17 33 34 still failing after round 1 of 3 5 16 17 25 33 34 38 39) of the indexes of job-sysround-ruler32k-paper-lows that failed before
 # writing any output (pods gone, cause unrecorded).  IDX_LIST maps this Job's index
 # to the original index; everything else is identical.
 # Low-budget companion to job-sysround-ruler32k-paper.yaml: the same 32K RULER setup
@@ -13,10 +13,17 @@ metadata:
   name: sysround-ruler32k-paper-lows-retry
 spec:
   completionMode: Indexed
-  completions: 9
-  parallelism: 9
+  completions: 4
+  parallelism: 4
   backoffLimitPerIndex: 2
-  maxFailedIndexes: 9
+  maxFailedIndexes: 4
+  # Pods removed by preemption/eviction vanished without logs and used up the
+  # retries (2 rounds).  Don't count those removals; real crashes still count.
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
   ttlSecondsAfterFinished: 86400
   template:
     spec:
@@ -84,7 +91,7 @@ spec:
           env:
             # original index i -> task i/SHARDS, shard i%SHARDS
             - name: IDX_LIST
-              value: "3 5 16 17 25 33 34 38 39"
+              value: "16 17 33 34"
             - name: SHARDS
               value: "10"
             - name: TASK_LIST
