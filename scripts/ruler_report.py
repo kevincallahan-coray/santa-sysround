@@ -35,8 +35,8 @@ print(f"methods={len(methods)} duplicates={dups} incomplete={bad or 'none'}")
 
 
 def key(m):
-    mm = re.match(r"(full|round|grpnr|grp)(\d*)(?:l(\d+))?", m)
-    return (int(mm.group(2) or 0), {"full": 0, "round": 1, "grp": 2, "grpnr": 3}[mm.group(1)],
+    mm = re.match(r"(full|round|grpnr|grp|lane)(\d*)(?:l(\d+))?", m)
+    return (int(mm.group(2) or 0), {"full": 0, "round": 1, "grp": 2, "grpnr": 3, "lane": 4}[mm.group(1)],
             int(mm.group(3) or 0))
 
 

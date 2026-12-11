@@ -66,13 +66,13 @@ for k, s in r.items():
 
 
 def parse(m):
-    mm = re.match(r"(full|round|grpnr|grp)(\d*)(?:l(\d+))?$", m)
+    mm = re.match(r"(full|round|grpnr|grp|lane)(\d*)(?:l(\d+))?$", m)
     return mm.group(1), int(mm.group(2) or 0), int(mm.group(3) or 0)
 
 
 def order(m):
     fam, s, l = parse(m)
-    return (s, {"full": 0, "round": 1, "grp": 2, "grpnr": 3}[fam], l)
+    return (s, {"full": 0, "round": 1, "grp": 2, "grpnr": 3, "lane": 4}[fam], l)
 
 
 rows = []

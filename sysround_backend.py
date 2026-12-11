@@ -31,6 +31,9 @@ Decoders (method labels):
                     then iid draws inside each block (L defaults to 32); unbiased
     grpnr{S}[l{L}]  same, but the m_b draws inside a block are WITHOUT
                     replacement (hardware-friendly; biased, see group_nr_counts)
+    lane{S}l{L}[-mid]  L parallel systematic roundings, lane j over rows j, j+L,
+                    j+2L, ... with its own offset; total count is random (not
+                    exactly S) but the output still divides by S; unbiased
 
 Row accounting is per KV head per decode step (GQA: a row is fetched once for
 the whole group, so V rows = union of nonzero rows over the group's query
@@ -57,7 +60,7 @@ class Method:
     decoder: str                # dense | sys | round | grp | grpnr
     s: int | None = None
     offset: str = "random"      # random | midpoint
-    group: int | None = None    # grp/grpnr only: block size L
+    group: int | None = None    # grp/grpnr: block size L; lane: number of lanes L
 
 
 def parse_method(text: str) -> Method:
@@ -78,6 +81,11 @@ def parse_method(text: str) -> Method:
                 raise ValueError(f"L must be >= 1 in {text!r}")
             return Method(label, dec, int(s_txt), "random", group)
         raise ValueError(f"bad method {text!r}")
+    if body.startswith("lane"):
+        s_txt, sep, l_txt = body[4:].partition("l")
+        if s_txt.isdigit() and sep and l_txt.isdigit() and int(s_txt) >= 1 and int(l_txt) >= 1:
+            return Method(label, "lane", int(s_txt), offset, int(l_txt))
+        raise ValueError(f"bad method {text!r} (lane needs S and L: lane16l32)")
     for dec in ("round", "sys"):
         if body.startswith(dec) and body[len(dec):].isdigit():
             s = int(body[len(dec):])
@@ -308,6 +316,33 @@ def group_nr_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor, gen) 
     return a + e
 
 
+def lane_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor) -> torch.Tensor:
+    """L parallel systematic roundings of x = S * softmax(scores).
+
+    Lane j holds rows j, j+L, j+2L, ...  Each lane runs its own systematic
+    rounding (cumulative sum of x along the lane, offset u_j):
+        n_i = floor(X_i + u_j) - floor(X_{i-L} + u_j).
+    So E[n_i] = x_i (unbiased with the 1/S weight) and each lane's total is
+    floor or ceil of its mass, but the overall total is random: between
+    S - (L-1) and S + (L-1), mean S.  L = 1 is round{S}; L >= C rounds every
+    row independently.
+
+    scores fp32 [..., C]; u [..., L] in [0, 1).  Returns float counts [..., C].
+    """
+    c = scores.shape[-1]
+    w = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
+    x = w * (float(s) / w.sum(dim=-1, keepdim=True))
+    nb = -(-c // L)
+    xp = x.new_zeros(x.shape[:-1] + (nb * L,))
+    xp[..., :c] = x
+    X = xp.view(x.shape[:-1] + (nb, L)).cumsum(dim=-2)                # per-lane running sum
+    uu = u.unsqueeze(-2)                                               # [..., 1, L]
+    hi = torch.floor(X + uu)
+    lo = torch.cat([torch.floor(uu), hi[..., :-1, :]], dim=-2)
+    n = (hi - lo).clamp_min(0.0)
+    return n.reshape(x.shape[:-1] + (nb * L,))[..., :c]
+
+
 def _offset(shape, m: Method, device, gen):
     if m.offset == "midpoint":
         return torch.full(shape, 0.5, device=device)
@@ -342,11 +377,14 @@ def decode_attend(scores: torch.Tensor, value: torch.Tensor, m: Method, gen):
         n = group_counts(scores, m.s, m.group, u, gen)
     elif m.decoder == "grpnr":
         n = group_nr_counts(scores, m.s, m.group, u, gen)
+    elif m.decoder == "lane":
+        n = lane_counts(scores, m.s, m.group, _offset((b, g, r, m.group), m, scores.device, gen))
     else:
         raise ValueError(m.decoder)
 
-    # Read only the nonzero rows: at most min(S, C) of them per query head.
-    k = min(m.s, c)
+    # Read only the nonzero rows: at most min(S, C) of them per query head
+    # (lane: the total can reach S + L - 1).
+    k = min(m.s + (m.group - 1 if m.decoder == "lane" else 0), c)
     cnt, idx = n.topk(k, dim=-1)                                   # zeros sort last
     rows = torch.gather(vf.unsqueeze(2).expand(b, g, r, c, d), 3,
                         idx.unsqueeze(-1).expand(b, g, r, k, d))  # [B,G,R,k,D]

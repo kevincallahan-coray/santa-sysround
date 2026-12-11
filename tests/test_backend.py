@@ -181,3 +181,45 @@ for lab in ("grp128", "grpnr128"):
     assert torch.isfinite(o).all()
 
 print("test_backend: PASS")
+
+
+# --- lane{S}l{L}: L parallel systematic roundings ---------------------------
+def test_lane():
+    m = sb.parse_method("lane16l32")
+    assert (m.decoder, m.s, m.group, m.offset) == ("lane", 16, 32, "random")
+    assert sb.parse_method("lane8l4-mid").offset == "midpoint"
+    for bad in ("lane16", "lane16l0", "lanel32"):
+        try:
+            sb.parse_method(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    sc = scores[0, 0, :1]                                       # [1, C]
+    x = torch.softmax(sc, -1) * 16
+    for L in (1, 4, 32, 128, 1000):
+        g = torch.Generator().manual_seed(L)
+        N = 20000
+        u = torch.rand(N, L, generator=g)
+        n = sb.lane_counts(sc.expand(N, C), 16, L, u)
+        assert torch.all(n == n.round()) and n.min() >= 0
+        assert n[:, -5:].abs().sum() == 0                       # masked rows never read
+        tot = n.sum(-1)
+        assert tot.min() >= 16 - (L - 1) - 1e-4 and tot.max() <= 16 + (L - 1) + 1e-4, (L, tot.min(), tot.max())
+        assert abs(tot.mean() - 16) < 0.1, (L, tot.mean())
+        err = (n.mean(0) - x).abs().max()
+        assert err < 0.05, (L, err)                             # E[n_i] = x_i
+        if L == 1:                                              # one lane = round{S}
+            same = (n == sb.sysround_counts(sc.expand(N, C), 16, u)).all(-1).float().mean()
+            assert same > 0.999, same                           # only fp32 round-off differs
+    # through decode_attend: estimate is unbiased and K slots cover S + L - 1
+    m = sb.parse_method("lane16l32")
+    acc = torch.zeros_like(exact)
+    g = torch.Generator().manual_seed(7)
+    for _ in range(2000):
+        o, info = sb.decode_attend(scores, value, m, g)
+        acc += o
+    assert rel(acc / 2000) < 0.03, rel(acc / 2000)
+    print("lane ok, mean-of-2000 rel err", round(rel(acc / 2000), 4))
+
+
+test_lane()
