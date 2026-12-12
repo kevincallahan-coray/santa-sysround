@@ -1,0 +1,142 @@
+# Retry of indexes 16 25 29 (failed on unhealthy nodes suncave-13 / ry-gpu-08, now excluded).
+# IDX_LIST maps this Job's index to the original index.
+# lane{S}l{L} on the same 32K RULER setup as job-sysround-ruler32k-paper(-lows).yaml
+# (4 tasks x 500 prompts, exact prefill, greedy, 64 new tokens, paper scoring, seed
+# 1690): L parallel systematic roundings over strided rows, output / S.
+# S = 4..256 x L = 32/64/128 (21 methods).  Compare with round/grp/grpnr and dense
+# in ruler32k_paper and ruler32k_paper_lows (same prompts, greedy).
+# Results: /shared/ruler/results/sysround/ruler32k_paper_lane/<task>/shard<k>/
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-ruler32k-paper-lane-retry
+spec:
+  completionMode: Indexed
+  completions: 3
+  parallelism: 3
+  backoffLimitPerIndex: 2
+  maxFailedIndexes: 3
+  # Pods removed by preemption/eviction don't use up retries; crashes still do.
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  # A10/L4/L40/L40S stayed well above NRP's 40% GPU-use floor; A40/A6000/3090 added
+                  # (user request, 2026-12-10) while those were all busy.  At 32K each
+                  # decode step reads the full cache, so GPU work per token is large;
+                  # verified with the 2-pod check before scaling.
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S", "NVIDIA-A40", "NVIDIA-RTX-A6000", "NVIDIA-GeForce-RTX-3090"]
+                  # This node's A10 gave NaN logits mid-decode and illegal memory
+                  # accesses on 2 of 2 runs; the same code was clean on other A10s.
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["hcc-nrp-shor-c6017.unl.edu", "suncave-13", "ry-gpu-08.sdsc.optiputer.net"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              read -r -a IDX <<< "$IDX_LIST"
+              I=${IDX[$JOB_COMPLETION_INDEX]}
+              SHARD=$((I % SHARDS))
+              read -r -a TASKS <<< "$TASK_LIST"
+              TASK=${TASKS[$((I / SHARDS))]}
+              PER=$(( (N_EXAMPLES + SHARDS - 1) / SHARDS ))
+              DATA=/shared/ruler/data/32768_500/$TASK/validation.jsonl
+              OUT=/shared/ruler/results/sysround/$RUN_NAME/$TASK/shard$SHARD
+              test -s "$DATA"
+              mkdir -p "$OUT"
+              source /repo/setup_env.sh
+              cd /repo
+              python run_sysround.py --mode e2e \
+                --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
+                --model "$MODEL" --max-examples "$PER" --example-offset $((SHARD * PER)) \
+                --max-input-tokens 32768 --prefill-chunk 4096 --offload-cache \
+                --methods "$METHODS" --seed 1690 --max-new-tokens 64 --metric-style paper
+          env:
+            # completions must equal SHARDS x (number of tasks in TASK_LIST)
+            - name: IDX_LIST
+              value: "16 25 29"
+            - name: SHARDS
+              value: "10"
+            - name: TASK_LIST
+              value: "fwe niah_multivalue qa_1 qa_2"
+            - name: RUN_NAME
+              value: ruler32k_paper_lane
+            - name: METHODS
+              value: "lane4l32,lane4l64,lane4l128,lane8l32,lane8l64,lane8l128,lane16l32,lane16l64,lane16l128,lane32l32,lane32l64,lane32l128,lane64l32,lane64l64,lane64l128,lane128l32,lane128l64,lane128l128,lane256l32,lane256l64,lane256l128"
+            - name: N_EXAMPLES
+              value: "500"
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            # Requests sized to real use (NRP also checks CPU/memory use against
+            # requests): one Python thread; weights load straight to the GPU; the
+            # pinned 32K prefill cache is ~4 GB of host RAM.
+            requests:
+              cpu: 1200m
+              memory: 8Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: 1440m
+              memory: 9830Mi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
