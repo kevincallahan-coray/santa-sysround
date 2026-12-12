@@ -223,3 +223,37 @@ def test_lane():
 
 
 test_lane()
+
+
+def test_lanen():
+    m = sb.parse_method("lanen16l32")
+    assert (m.decoder, m.s, m.group, m.offset) == ("lanen", 16, 32, "random")
+    assert sb.parse_method("lanen8l4-mid").offset == "midpoint"
+    # weights sum to 1: a constant V gives back that constant exactly, every draw
+    const = torch.ones_like(value) * 3.0
+    g = torch.Generator().manual_seed(11)
+    for s, L in ((4, 128), (16, 32), (64, 64)):
+        mm = sb.parse_method(f"lanen{s}l{L}")
+        for _ in range(50):
+            o, _ = sb.decode_attend(scores, const, mm, g)
+            assert torch.allclose(o, torch.full_like(o, 3.0), atol=1e-5)
+    # total-0 fallback (S=1, L=1000: most draws read nothing) still reads one row
+    o, info = sb.decode_attend(scores, const, sb.parse_method("lanen1l1000"), g)
+    assert torch.allclose(o, torch.full_like(o, 3.0), atol=1e-5)
+    assert (info["nnz"] >= 1).all()
+    # close to exact on average (ratio estimator: small bias allowed)
+    acc = torch.zeros_like(exact)
+    for _ in range(2000):
+        o, _ = sb.decode_attend(scores, value, m, g)
+        acc += o
+    assert rel(acc / 2000) < 0.05, rel(acc / 2000)
+    # single-draw error vs lane and round at S=16
+    errs = {}
+    for lab in ("round16", "lane16l32", "lanen16l32"):
+        mm = sb.parse_method(lab)
+        errs[lab] = sum(rel(sb.decode_attend(scores, value, mm, g)[0]) for _ in range(300)) / 300
+    print("lanen ok, mean-of-2000 rel err", round(rel(acc / 2000), 4),
+          "single-draw rel err", {k: round(v, 3) for k, v in errs.items()})
+
+
+test_lanen()

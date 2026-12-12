@@ -43,9 +43,9 @@ print(f"methods={len(scores)} duplicates={dups} incomplete={bad or 'none'}")
 
 
 def key(m):
-    mm = re.match(r"(full|round|grpnr|grp|lane)(\d*)(?:l(\d+))?", m)
+    mm = re.match(r"(full|round|grpnr|grp|lanen|lane)(\d*)(?:l(\d+))?", m)
     fam, s, l = mm.group(1), int(mm.group(2) or 0), int(mm.group(3) or 0)
-    order = {"full": 0, "round": 1, "grp": 2, "grpnr": 3, "lane": 4}[fam]
+    order = {"full": 0, "round": 1, "grp": 2, "grpnr": 3, "lane": 4, "lanen": 5}[fam]
     return (s, order, l)
 
 

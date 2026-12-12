@@ -34,6 +34,10 @@ Decoders (method labels):
     lane{S}l{L}[-mid]  L parallel systematic roundings, lane j over rows j, j+L,
                     j+2L, ... with its own offset; total count is random (not
                     exactly S) but the output still divides by S; unbiased
+    lanen{S}l{L}[-mid] same counts as lane, but the output divides by the
+                    realized total sum(n) so the weights sum to 1 (ratio
+                    estimator: slightly biased); a draw with total 0 falls back
+                    to the highest-scoring row
 
 Row accounting is per KV head per decode step (GQA: a row is fetched once for
 the whole group, so V rows = union of nonzero rows over the group's query
@@ -57,7 +61,7 @@ import torch.nn.functional as F
 @dataclass(frozen=True)
 class Method:
     label: str
-    decoder: str                # dense | sys | round | grp | grpnr
+    decoder: str                # dense | sys | round | grp | grpnr | lane | lanen
     s: int | None = None
     offset: str = "random"      # random | midpoint
     group: int | None = None    # grp/grpnr: block size L; lane: number of lanes L
@@ -82,9 +86,10 @@ def parse_method(text: str) -> Method:
             return Method(label, dec, int(s_txt), "random", group)
         raise ValueError(f"bad method {text!r}")
     if body.startswith("lane"):
-        s_txt, sep, l_txt = body[4:].partition("l")
+        dec = "lanen" if body.startswith("lanen") else "lane"
+        s_txt, sep, l_txt = body[len(dec):].partition("l")
         if s_txt.isdigit() and sep and l_txt.isdigit() and int(s_txt) >= 1 and int(l_txt) >= 1:
-            return Method(label, "lane", int(s_txt), offset, int(l_txt))
+            return Method(label, dec, int(s_txt), offset, int(l_txt))
         raise ValueError(f"bad method {text!r} (lane needs S and L: lane16l32)")
     for dec in ("round", "sys"):
         if body.startswith(dec) and body[len(dec):].isdigit():
@@ -377,18 +382,25 @@ def decode_attend(scores: torch.Tensor, value: torch.Tensor, m: Method, gen):
         n = group_counts(scores, m.s, m.group, u, gen)
     elif m.decoder == "grpnr":
         n = group_nr_counts(scores, m.s, m.group, u, gen)
-    elif m.decoder == "lane":
+    elif m.decoder in ("lane", "lanen"):
         n = lane_counts(scores, m.s, m.group, _offset((b, g, r, m.group), m, scores.device, gen))
+        if m.decoder == "lanen":
+            # total 0 is possible when S < L: read the top-scoring row instead
+            empty = (n.sum(dim=-1, keepdim=True) == 0).float()
+            top = F.one_hot(scores.argmax(dim=-1), c).float()
+            n = n + empty * top
     else:
         raise ValueError(m.decoder)
 
     # Read only the nonzero rows: at most min(S, C) of them per query head
     # (lane: the total can reach S + L - 1).
-    k = min(m.s + (m.group - 1 if m.decoder == "lane" else 0), c)
+    lane = m.decoder in ("lane", "lanen")
+    k = min(m.s + (m.group - 1 if lane else 0), c)
     cnt, idx = n.topk(k, dim=-1)                                   # zeros sort last
     rows = torch.gather(vf.unsqueeze(2).expand(b, g, r, c, d), 3,
                         idx.unsqueeze(-1).expand(b, g, r, k, d))  # [B,G,R,k,D]
-    out = torch.einsum("bgrk,bgrkd->bgrd", cnt / float(m.s), rows)
+    denom = cnt.sum(dim=-1, keepdim=True) if m.decoder == "lanen" else float(m.s)
+    out = torch.einsum("bgrk,bgrkd->bgrd", cnt / denom, rows)
 
     nz = n > 0
     with torch.no_grad():
