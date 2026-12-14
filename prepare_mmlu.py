@@ -5,7 +5,7 @@ the paper's system prompt verbatim, the question followed by the four labeled
 choices as the user turn.  The paper does not state the choice label format; we
 use "A. ...", one choice per line, after a blank line.
 
-Data: cais/mmlu, config "all", validation split (parquet from the Hub).
+Data: cais/mmlu, config "all", validation split (Hub rows API, dataset order).
 Each output row: {"index", "subject", "input": chat-templated prompt, "outputs": [gold letter]}
 
   python prepare_mmlu.py --out /tmp/mmlu/val_paper.jsonl [--model ...]
@@ -28,12 +28,28 @@ def user_turn(question, choices):
     return question.strip() + "\n\n" + "\n".join(lines)
 
 
+ROWS_API = ("https://datasets-server.huggingface.co/rows?dataset=cais/mmlu&config=all"
+            "&split=validation&offset={}&length=100")
+
+
 def load_validation():
-    import pandas as pd
-    from huggingface_hub import hf_hub_download
-    path = hf_hub_download("cais/mmlu", "all/validation-00000-of-00001.parquet",
-                           repo_type="dataset", token=os.getenv("HF_TOKEN"))
-    return pd.read_parquet(path)
+    """Rows in dataset order via the Hub's JSON rows API (no parquet engine needed)."""
+    import urllib.request
+    rows = []
+    while True:
+        for attempt in range(5):
+            try:
+                with urllib.request.urlopen(ROWS_API.format(len(rows)), timeout=60) as r:
+                    page = json.loads(r.read().decode("utf-8"))
+                break
+            except Exception as e:  # transient HTTP errors: retry immediately
+                if attempt == 4:
+                    raise
+                print(f"rows API retry {attempt + 1}: {e}", flush=True)
+        got = [x["row"] for x in page["rows"]]
+        rows.extend(got)
+        if not got or len(rows) >= page.get("num_rows_total", 0):
+            return rows
 
 
 def main():
@@ -49,15 +65,15 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     n_tok = []
     with open(out, "w", encoding="utf-8") as f:
-        for i, row in enumerate(df.itertuples(index=False)):
-            choices = list(row.choices)
+        for i, row in enumerate(df):
+            choices = list(row["choices"])
             assert len(choices) == 4, (i, choices)
             msgs = [{"role": "system", "content": PAPER_SYSTEM},
-                    {"role": "user", "content": user_turn(row.question, choices)}]
+                    {"role": "user", "content": user_turn(row["question"], choices)}]
             text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             n_tok.append(len(tok(text, add_special_tokens=False)["input_ids"]))
-            f.write(json.dumps({"index": i, "subject": row.subject, "input": text,
-                                "outputs": [LETTERS[int(row.answer)]]}) + "\n")
+            f.write(json.dumps({"index": i, "subject": row["subject"], "input": text,
+                                "outputs": [LETTERS[int(row["answer"])]]}) + "\n")
     print(f"wrote {len(df)} rows to {out}; prompt tokens min {min(n_tok)} "
           f"mean {sum(n_tok) / len(n_tok):.0f} max {max(n_tok)}", flush=True)
 

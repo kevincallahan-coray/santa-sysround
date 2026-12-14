@@ -72,7 +72,15 @@ spec:
               mkdir -p "$OUT"
               source /repo/setup_env.sh
               cd /repo
-              python prepare_mmlu.py --out "$DATA" --model "$MODEL"
+              # Prepared once and cached on the shared volume (the prompt depends only
+              # on the tokenizer's chat template); other pods copy it.
+              CACHE=/shared/ruler/data/mmlu/val_paper.jsonl
+              if [ -s "$CACHE" ] && [ "$(wc -l < "$CACHE")" = 1531 ]; then
+                mkdir -p "$(dirname "$DATA")" && cp "$CACHE" "$DATA"
+              else
+                python prepare_mmlu.py --out "$DATA" --model "$MODEL"
+                mkdir -p "$(dirname "$CACHE")" && cp "$DATA" "$CACHE.$$" && mv "$CACHE.$$" "$CACHE"
+              fi
               python run_sysround.py --mode "$MODE" \
                 --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
                 --model "$MODEL" --max-examples "$PER" --example-offset $((SHARD * PER)) --max-input-tokens 4096 --metric-style paper \
