@@ -33,6 +33,26 @@ def gsm8k_paper_answer(pred: str):
     return None
 
 
+def mmlu_paper_answer(pred: str):
+    """arXiv 2605.01910, Table 24: look at the text after the last newline and take the
+    first A-D there; if none, scan the final 10 whitespace-separated tokens right to
+    left.  The paper says "first capital A-D (case-insensitive)", which read literally
+    would take the "A" of "Answer: B"; we take standalone letters only (word
+    boundaries, so "(B)", "B.", "**B**" count), upper case, plus a last line that is
+    a single lower-case letter."""
+    text = pred.rstrip()
+    last = text.rsplit("\n", 1)[-1].strip()
+    if re.fullmatch(r"[\W_]*[a-dA-D][\W_]*", last):
+        return re.search(r"[a-dA-D]", last).group().upper()
+    m = re.search(r"\b([A-D])\b", last)
+    if m:
+        return m.group(1)
+    for t in reversed(text.split()[-10:]):
+        if re.fullmatch(r"[\W_]*[A-D][\W_]*", t):
+            return re.search(r"[A-D]", t).group()
+    return None
+
+
 def fwe_paper_score(pred: str, refs) -> float:
     """arXiv 2605.01910, Table 25: gold words present in the output (case-insensitive
     set match against the output's words), divided by 3."""
@@ -67,6 +87,9 @@ def score_prediction(pred: str, refs, metric: str) -> float:
         if ans is None or not refs:
             return 0.0
         return 1.0 if abs(float(ans) - float(str(refs[0]).replace(",", ""))) < 1e-6 else 0.0
+    if metric == "mmlu_paper":
+        ans = mmlu_paper_answer(pred)
+        return 1.0 if ans is not None and refs and ans == str(refs[0]).strip().upper() else 0.0
     if metric == "gsm8k":
         ans = gsm8k_answer(pred)
         if ans is None or not refs:
@@ -95,7 +118,7 @@ def metric_for_task(task: str, style: str = "ruler") -> str:
         return "part"
     if task in {"fwe", "niah_multivalue"}:
         return "all"
-    if task in ("gsm8k", "gsm8k_paper"):
+    if task in ("gsm8k", "gsm8k_paper", "mmlu_paper"):
         return task
     raise ValueError(f"Unsupported task for this first experiment: {task}")
 

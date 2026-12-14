@@ -28,7 +28,7 @@ sys.path.insert(0, str(HERE))
 
 from sysround_backend import BACKEND_NAME, CONTROLLER, parse_method, register_backend  # noqa: E402
 
-RULER_TOKENS = {"fwe": 50, "niah_multivalue": 128, "qa_1": 32, "qa_2": 32, "gsm8k": 512, "gsm8k_paper": 1024}
+RULER_TOKENS = {"fwe": 50, "niah_multivalue": 128, "qa_1": 32, "qa_2": 32, "gsm8k": 512, "gsm8k_paper": 1024, "mmlu_paper": 1024}
 
 
 def parse_args(argv=None):

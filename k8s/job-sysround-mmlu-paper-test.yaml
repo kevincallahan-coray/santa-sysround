@@ -1,0 +1,132 @@
+# MMLU (arXiv 2605.01910 Table 24) smoke test: 96 validation questions, 1 run,
+# dense + round16 + lanen16l32, to check the prompt, extraction and timing.
+# Results: /shared/ruler/results/sysround/mmlu_paper_test/run0/shard0/
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-mmlu-paper-test
+spec:
+  completionMode: Indexed
+  completions: 1
+  parallelism: 1
+  backoffLimitPerIndex: 1
+  maxFailedIndexes: 1
+  # Pods removed by preemption/eviction don't use up retries; crashes still do.
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  # GPU types that stayed >55% utilized even one problem at a time
+                  # (3090/4090 nodes with old Xeons fell under NRP's 40% floor).
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S", "NVIDIA-A40", "NVIDIA-RTX-A6000", "NVIDIA-GeForce-RTX-3090"]
+                  # Faulty A10 (NaN logits / illegal memory access on 2 of 2 runs).
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["hcc-nrp-shor-c6017.unl.edu"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              SHARD=$((JOB_COMPLETION_INDEX % SHARDS))
+              RUN=$((JOB_COMPLETION_INDEX / SHARDS))
+              read -r -a SEEDS <<< "$SEED_LIST"
+              SEED=${SEEDS[$RUN]}
+              PER=$(( (N_EXAMPLES + SHARDS - 1) / SHARDS ))
+              TASK=mmlu_paper
+              DATA=/tmp/mmlu/val_paper.jsonl
+              OUT=/shared/ruler/results/sysround/$RUN_NAME/run$RUN/shard$SHARD
+              mkdir -p "$OUT"
+              source /repo/setup_env.sh
+              cd /repo
+              python prepare_mmlu.py --out "$DATA" --model "$MODEL"
+              python run_sysround.py --mode "$MODE" \
+                --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
+                --model "$MODEL" --max-examples "$PER" --example-offset $((SHARD * PER)) --max-input-tokens 4096 --metric-style paper \
+                --methods "$METHODS" --seed "$SEED" \
+                --temperature 0.6 --top-p 0.95 --repetition-penalty 1.1 --max-new-tokens 1024 --batch-size 16
+          env:
+            # completions must equal SHARDS x (number of seeds in SEED_LIST)
+            - name: SHARDS
+              value: "1"
+            - name: SEED_LIST
+              value: "1690 2690 3690"
+            - name: MODE
+              value: e2e
+            - name: RUN_NAME
+              value: mmlu_paper_test
+            - name: METHODS
+              value: "full,round16,lanen16l32"
+            - name: N_EXAMPLES
+              value: "96"
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            # GPU-bound; 8B bf16 load peaks ~16 GB host RAM (limit/request <= 1.2).
+            requests:
+              cpu: "2"
+              memory: 20Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "2"
+              memory: 24Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
