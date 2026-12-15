@@ -1,0 +1,163 @@
+# MMLU indexes not yet done, WITHOUT the shared CephFS volume (it stopped mounting
+# on 2026-12-15): results go to /tmp and leave as base64 tar in the pod log.
+# 10Gi memory request, 3090/4090 allowed.  IDX_LIST maps this index to the original.
+# MMLU as in arXiv 2605.01910 (Table 24, Llama-3.1-8B-Instruct): validation split,
+# all 1531 questions, zero-shot, the paper's system prompt, answer = the letter on the
+# last line (see ruler_metrics.mmlu_paper_answer).  Sampling temperature 0.6, top-p
+# 0.95, repetition penalty 1.1, 3 runs (seeds 1690/2690/3690), max 1024 new tokens,
+# batches of 16.  Every method we have, S = 16..256, L = 32/64/128:
+#   dense-round: full, round{S}; grp/grpnr: {S}l{L}; lane/lanen: {S}l{L}  (66 methods)
+# Index = (run * GROUPS + group) * SHARDS + shard; 3 x 5 x 6 = 90 pods.
+# The token sampler is seeded per (run seed, question), so methods pair per question.
+# Results: pod log, between ===RESULTS-TAR-BEGIN/END=== (scripts/fetch-log-results.sh)
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-mmlu-paper-rest4
+spec:
+  completionMode: Indexed
+  completions: 49
+  parallelism: 25
+  backoffLimitPerIndex: 1
+  maxFailedIndexes: 49
+  # Pods removed by preemption/eviction don't use up retries; crashes still do.
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  # GPU types that stayed >55% utilized even one problem at a time
+                  # (3090/4090 nodes with old Xeons fell under NRP's 40% floor).
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    # 3090/4090 back in (A10-class nodes were full); k8s-chase-ci-07
+                    # excluded: its 3090 held an MMLU pod at 38% GPU (NRP floor is 40%).
+                    values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S", "NVIDIA-A40", "NVIDIA-RTX-A6000", "NVIDIA-GeForce-RTX-3090", "NVIDIA-GeForce-RTX-4090"]
+                  # Faulty A10 (NaN logits / illegal memory access on 2 of 2 runs).
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["hcc-nrp-shor-c6017.unl.edu", "ry-gpu-08.sdsc.optiputer.net", "suncave-13", "k8s-chase-ci-07.calit2.optiputer.net"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              read -r -a GRPS <<< "$GROUP_LIST"
+              NG=${#GRPS[@]}
+              read -r -a IDX <<< "$IDX_LIST"
+              I=${IDX[$JOB_COMPLETION_INDEX]}
+              SHARD=$((I % SHARDS))
+              G=$(( (I / SHARDS) % NG ))
+              RUN=$((I / (SHARDS * NG)))
+              GROUP=${GRPS[$G]}
+              MV="METHODS_${GROUP//-/_}"
+              METHODS=${!MV}
+              read -r -a SEEDS <<< "$SEED_LIST"
+              SEED=${SEEDS[$RUN]}
+              PER=$(( (N_EXAMPLES + SHARDS - 1) / SHARDS ))
+              TASK=mmlu_paper
+              DATA=/tmp/mmlu/val_paper.jsonl
+              OUT=/tmp/out/sysround/$RUN_NAME/$GROUP/run$RUN/shard$SHARD
+              mkdir -p "$OUT"
+              source /repo/setup_env.sh
+              cd /repo
+              python prepare_mmlu.py --out "$DATA" --model "$MODEL"
+              python run_sysround.py --mode "$MODE" \
+                --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
+                --model "$MODEL" --max-examples "$PER" --example-offset $((SHARD * PER)) --max-input-tokens 4096 --metric-style paper \
+                --methods "$METHODS" --seed "$SEED" \
+                --temperature 0.6 --top-p 0.95 --repetition-penalty 1.1 --max-new-tokens 1024 --batch-size 16
+              # Results leave through the pod log (scripts/fetch-log-results.sh).
+              echo "===RESULTS-TAR-BEGIN==="
+              tar -czf - -C /tmp/out sysround | base64
+              echo "===RESULTS-TAR-END==="
+          env:
+            # completions must equal SHARDS x groups x seeds = 6 x 5 x 3
+            - name: IDX_LIST
+              value: "7 13 25 30 34 36 37 43 44 47 48 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89"
+            - name: SHARDS
+              value: "6"
+            - name: SEED_LIST
+              value: "1690 2690 3690"
+            - name: MODE
+              value: e2e
+            - name: RUN_NAME
+              value: mmlu_paper
+            - name: GROUP_LIST
+              value: "dense-round grp grpnr lane lanen"
+            - name: METHODS_dense_round
+              value: "full,round16,round32,round64,round128,round256"
+            - name: METHODS_grp
+              value: "grp16l32,grp16l64,grp16l128,grp32l32,grp32l64,grp32l128,grp64l32,grp64l64,grp64l128,grp128l32,grp128l64,grp128l128,grp256l32,grp256l64,grp256l128"
+            - name: METHODS_grpnr
+              value: "grpnr16l32,grpnr16l64,grpnr16l128,grpnr32l32,grpnr32l64,grpnr32l128,grpnr64l32,grpnr64l64,grpnr64l128,grpnr128l32,grpnr128l64,grpnr128l128,grpnr256l32,grpnr256l64,grpnr256l128"
+            - name: METHODS_lane
+              value: "lane16l32,lane16l64,lane16l128,lane32l32,lane32l64,lane32l128,lane64l32,lane64l64,lane64l128,lane128l32,lane128l64,lane128l128,lane256l32,lane256l64,lane256l128"
+            - name: METHODS_lanen
+              value: "lanen16l32,lanen16l64,lanen16l128,lanen32l32,lanen32l64,lanen32l128,lanen64l32,lanen64l64,lanen64l128,lanen128l32,lanen128l64,lanen128l128,lanen256l32,lanen256l64,lanen256l128"
+            - name: N_EXAMPLES
+              value: "1531"
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            # 10Gi: the 32K RULER Jobs load the same 8B model under a 9.6Gi limit;
+            # 20Gi left pods unschedulable on a full cluster (limit/request <= 1.2).
+            requests:
+              cpu: "2"
+              memory: 10Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "2"
+              memory: 12Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
