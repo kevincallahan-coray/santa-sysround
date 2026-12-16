@@ -257,3 +257,41 @@ def test_lanen():
 
 
 test_lanen()
+
+
+def test_near():
+    for lab, dec in (("near16", "near"), ("nearn16", "nearn")):
+        m = sb.parse_method(lab)
+        assert (m.decoder, m.s) == (dec, 16)
+    # counts are deterministic nearest rounding of S * p
+    p = torch.softmax(scores, dim=-1)
+    n = sb.nearest_counts(scores, 16)
+    assert torch.equal(n, torch.floor(16 * p + 0.5))
+    assert (n.sum(-1) <= 32).all() and ((n > 0).sum(-1) <= 32).all()
+    g = torch.Generator().manual_seed(5)
+    const = torch.ones_like(value) * 3.0
+    for s in (4, 16, 64):
+        # deterministic: same output on repeat calls
+        o1, _ = sb.decode_attend(scores, value, sb.parse_method(f"near{s}"), g)
+        o2, _ = sb.decode_attend(scores, value, sb.parse_method(f"near{s}"), g)
+        assert torch.equal(o1, o2)
+        # near: output equals sum(n)/S * V for constant V; nearn: exactly V
+        o, _ = sb.decode_attend(scores, const, sb.parse_method(f"near{s}"), g)
+        tot = sb.nearest_counts(scores, s).sum(-1, keepdim=True) / s
+        assert torch.allclose(o, 3.0 * tot.expand_as(o), atol=1e-5)
+        o, _ = sb.decode_attend(scores, const, sb.parse_method(f"nearn{s}"), g)
+        assert torch.allclose(o, torch.full_like(o, 3.0), atol=1e-5)
+    # flat scores with S=1 over many rows: every count is 0
+    flat = torch.zeros(1, 1, 1, 1000)
+    v1 = torch.ones(1, 1, 1000, 8)
+    o, info = sb.decode_attend(flat, v1, sb.parse_method("near1"), g)
+    assert torch.equal(o, torch.zeros_like(o)) and (info["nnz"] == 0).all()
+    o, info = sb.decode_attend(flat, v1, sb.parse_method("nearn1"), g)
+    assert torch.allclose(o, torch.ones_like(o)) and (info["nnz"] == 1).all()
+    errs = {lab: rel(sb.decode_attend(scores, value, sb.parse_method(lab), g)[0])
+            for lab in ("near16", "nearn16", "near64", "nearn64")}
+    errs["round16 (mean of 300)"] = sum(rel(sb.decode_attend(scores, value, sb.parse_method("round16"), g)[0]) for _ in range(300)) / 300
+    print("near ok, rel err", {k: round(float(v), 3) for k, v in errs.items()})
+
+
+test_near()

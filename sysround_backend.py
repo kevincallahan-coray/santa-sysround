@@ -38,6 +38,13 @@ Decoders (method labels):
                     realized total sum(n) so the weights sum to 1 (ratio
                     estimator: slightly biased); a draw with total 0 falls back
                     to the highest-scoring row
+    near{S}         deterministic nearest rounding, no sampling:
+                    n_i = floor(S * p_i + 1/2); output divides by S.  Rows with
+                    S * p_i < 1/2 are dropped, so the tail mass is lost (biased)
+                    and a step with every n_i = 0 returns a zero vector
+    nearn{S}        same counts, output divides by the realized total sum(n)
+                    so the weights sum to 1; total 0 falls back to the
+                    highest-scoring row
 
 Row accounting is per KV head per decode step (GQA: a row is fetched once for
 the whole group, so V rows = union of nonzero rows over the group's query
@@ -61,7 +68,7 @@ import torch.nn.functional as F
 @dataclass(frozen=True)
 class Method:
     label: str
-    decoder: str                # dense | sys | round | grp | grpnr | lane | lanen
+    decoder: str                # dense | sys | round | grp | grpnr | lane | lanen | near | nearn
     s: int | None = None
     offset: str = "random"      # random | midpoint
     group: int | None = None    # grp/grpnr: block size L; lane: number of lanes L
@@ -91,6 +98,12 @@ def parse_method(text: str) -> Method:
         if s_txt.isdigit() and sep and l_txt.isdigit() and int(s_txt) >= 1 and int(l_txt) >= 1:
             return Method(label, dec, int(s_txt), offset, int(l_txt))
         raise ValueError(f"bad method {text!r} (lane needs S and L: lane16l32)")
+    if body.startswith("near") and offset == "random":
+        dec = "nearn" if body.startswith("nearn") else "near"
+        s_txt = body[len(dec):]
+        if s_txt.isdigit() and int(s_txt) >= 1:
+            return Method(label, dec, int(s_txt))
+        raise ValueError(f"bad method {text!r} (near needs S: near16, nearn16)")
     for dec in ("round", "sys"):
         if body.startswith(dec) and body[len(dec):].isdigit():
             s = int(body[len(dec):])
@@ -348,6 +361,18 @@ def lane_counts(scores: torch.Tensor, s: int, L: int, u: torch.Tensor) -> torch.
     return n.reshape(x.shape[:-1] + (nb * L,))[..., :c]
 
 
+def nearest_counts(scores: torch.Tensor, s: int) -> torch.Tensor:
+    """Deterministic nearest rounding of x = S * softmax(scores): n_i = floor(x_i + 1/2).
+
+    No randomness.  Each nonzero row has x_i >= 1/2, so at most 2S rows are
+    nonzero and the total is between 0 and 2S.  Biased: rows with x_i < 1/2
+    get nothing.
+    """
+    w = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
+    x = w * (float(s) / w.sum(dim=-1, keepdim=True))
+    return torch.floor(x + 0.5)
+
+
 def _offset(shape, m: Method, device, gen):
     if m.offset == "midpoint":
         return torch.full(shape, 0.5, device=device)
@@ -373,8 +398,14 @@ def decode_attend(scores: torch.Tensor, value: torch.Tensor, m: Method, gen):
         full = torch.full((b, g), c, device=scores.device, dtype=torch.long)
         return out, {"v_rows": full, "nnz": None, "det": None}
 
-    u = _offset((b, g, r, 1), m, scores.device, gen)
-    if m.decoder == "round":
+    u = None if m.decoder in ("near", "nearn") else _offset((b, g, r, 1), m, scores.device, gen)
+    if m.decoder in ("near", "nearn"):
+        n = nearest_counts(scores, m.s)
+        if m.decoder == "nearn":
+            empty = (n.sum(dim=-1, keepdim=True) == 0).float()
+            top = F.one_hot(scores.argmax(dim=-1), c).float()
+            n = n + empty * top
+    elif m.decoder == "round":
         n = sysround_counts(scores, m.s, u)
     elif m.decoder == "sys":
         n = syssample_counts(scores, m.s, u)
@@ -393,13 +424,16 @@ def decode_attend(scores: torch.Tensor, value: torch.Tensor, m: Method, gen):
         raise ValueError(m.decoder)
 
     # Read only the nonzero rows: at most min(S, C) of them per query head
-    # (lane: the total can reach S + L - 1).
+    # (lane: the total can reach S + L - 1; near: up to 2S rows have x >= 1/2).
     lane = m.decoder in ("lane", "lanen")
-    k = min(m.s + (m.group - 1 if lane else 0), c)
+    if m.decoder in ("near", "nearn"):
+        k = min(2 * m.s, c)
+    else:
+        k = min(m.s + (m.group - 1 if lane else 0), c)
     cnt, idx = n.topk(k, dim=-1)                                   # zeros sort last
     rows = torch.gather(vf.unsqueeze(2).expand(b, g, r, c, d), 3,
                         idx.unsqueeze(-1).expand(b, g, r, k, d))  # [B,G,R,k,D]
-    denom = cnt.sum(dim=-1, keepdim=True) if m.decoder == "lanen" else float(m.s)
+    denom = cnt.sum(dim=-1, keepdim=True) if m.decoder in ("lanen", "nearn") else float(m.s)
     out = torch.einsum("bgrk,bgrkd->bgrd", cnt / denom, rows)
 
     nz = n > 0

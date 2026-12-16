@@ -1,0 +1,143 @@
+# Deterministic nearest rounding on the same 32K RULER setup as
+# job-sysround-ruler32k-paper(-lows/-lane).yaml (4 tasks x 500 prompts, exact
+# prefill, greedy, 64 new tokens, paper scoring, seed 1690):
+#   near{S}:  n_i = floor(S p_i + 1/2), output / S (dropped tail mass is lost)
+#   nearn{S}: same counts, output / sum(n) (total 0 -> top-scoring row)
+# S = 4..256 (14 methods).  Prompts are read from the shared volume (read-only);
+# results leave through the pod log between ===RESULTS-TAR-BEGIN/END===
+# (scripts/fetch-log-results.sh), into results/sysround/ruler32k_paper_near/<task>/shard<k>/
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: sysround-ruler32k-paper-near
+spec:
+  completionMode: Indexed
+  completions: 40
+  parallelism: 40
+  backoffLimitPerIndex: 2
+  maxFailedIndexes: 40
+  # Pods removed by preemption/eviction don't use up retries; crashes still do.
+  podFailurePolicy:
+    rules:
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              # Data-center / workstation GPUs (any node but the known-bad ones) ...
+              - matchExpressions:
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values: ["NVIDIA-A10", "NVIDIA-L4", "NVIDIA-L40", "NVIDIA-L40S", "NVIDIA-A40", "NVIDIA-RTX-A6000"]
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values: ["hcc-nrp-shor-c6017.unl.edu", "ry-gpu-08.sdsc.optiputer.net", "suncave-13"]
+              # ... or one of the 3090 nodes that held >= 50% GPU on these MMLU runs.
+              # Others (k8s-chase-ci-07 at 38%, knuron at 32%: old Xeons) starve the GPU.
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: ["nrp-01.laccd.edu", "k8s-3090-02.clemson.edu", "nautilus01.hsrn.nyu.edu"]
+      initContainers:
+        - name: clone
+          image: alpine/git
+          command: ["sh", "-c"]
+          args:
+            - git clone --depth 1 https://github.com/kevincallahan-coray/santa-sysround.git /repo
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+          resources:
+            requests:
+              cpu: "250m"
+              memory: 256Mi
+            limits:
+              cpu: "250m"
+              memory: 256Mi
+      containers:
+        - name: run
+          image: gitlab-registry.nrp-nautilus.io/prp/jupyter-stack/prp
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              SHARD=$((JOB_COMPLETION_INDEX % SHARDS))
+              read -r -a TASKS <<< "$TASK_LIST"
+              TASK=${TASKS[$((JOB_COMPLETION_INDEX / SHARDS))]}
+              PER=$(( (N_EXAMPLES + SHARDS - 1) / SHARDS ))
+              DATA=/shared/ruler/data/32768_500/$TASK/validation.jsonl
+              OUT=/tmp/out/sysround/$RUN_NAME/$TASK/shard$SHARD
+              test -s "$DATA"
+              mkdir -p "$OUT"
+              source /repo/setup_env.sh
+              cd /repo
+              python run_sysround.py --mode e2e \
+                --dataset "$DATA" --task "$TASK" --output-dir "$OUT" \
+                --model "$MODEL" --max-examples "$PER" --example-offset $((SHARD * PER)) \
+                --max-input-tokens 32768 --prefill-chunk 4096 --offload-cache \
+                --methods "$METHODS" --seed 1690 --max-new-tokens 64 --metric-style paper
+              echo "===RESULTS-TAR-BEGIN==="
+              tar -czf - -C /tmp/out sysround | base64
+              echo "===RESULTS-TAR-END==="
+          env:
+            # completions must equal SHARDS x (number of tasks in TASK_LIST)
+            - name: SHARDS
+              value: "10"
+            - name: TASK_LIST
+              value: "fwe niah_multivalue qa_1 qa_2"
+            - name: RUN_NAME
+              value: ruler32k_paper_near
+            - name: METHODS
+              value: "near4,near8,near16,near32,near64,near128,near256,nearn4,nearn8,nearn16,nearn32,nearn64,nearn128,nearn256"
+            - name: N_EXAMPLES
+              value: "500"
+            - name: MODEL
+              value: meta-llama/Meta-Llama-3.1-8B-Instruct
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: token
+            - name: HF_HOME
+              value: /tmp/hf
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: expandable_segments:True
+          resources:
+            # Requests sized to real use (NRP also checks CPU/memory use against
+            # requests): one Python thread; weights load straight to the GPU; the
+            # pinned 32K prefill cache is ~4 GB of host RAM.
+            requests:
+              cpu: 1200m
+              memory: 8Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: 1440m
+              memory: 9830Mi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: repo
+              mountPath: /repo
+            - name: shared
+              mountPath: /shared
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: repo
+          emptyDir: {}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: kevin-ruler-shared
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
